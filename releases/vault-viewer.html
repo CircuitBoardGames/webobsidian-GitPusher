@@ -252,41 +252,60 @@
     await Promise.all(workers);
   }
 
-  // Scans every markdown note's content to build the graph/backlinks/tags
-  // that would otherwise come from a pre-built vault-index.json. `readText`
-  // is the mode's own content-fetcher (github blob fetch or local file
-  // read) -- this is what makes the function usable by both modes. Fetches
-  // up to 8 notes concurrently rather than one at a time, and logs progress
-  // for large scans so a slow (not broken) build is visible in devtools.
-  async function buildGraphFromFiles(mdPaths, readText) {
-    var nodesByPath = {}, linksByPath = {}, tagCounts = {}, topFolders = {};
+  // Cap on how many markdown blobs an auto-discover graph build will fetch
+  // from GitHub. A general repo (not a small dedicated vault) can hold
+  // thousands of .md -- this repo itself has ~7.4k -- and fetching every one
+  // blob-by-blob never finishes in a reasonable time and trips GitHub's
+  // secondary rate limits. Beyond the cap we still show the notes as nodes
+  // (from their tree paths, free) but don't fetch their content for
+  // tags/links, and we tell the user the graph is partial and to load a
+  // pre-built index instead. Local mode has no such cost, so it isn't capped.
+  var MAX_GRAPH_SCAN = 1200;
+
+  // Builds the graph/backlinks/tags from markdown content. Every path becomes
+  // a node up front (structure is free); content is then fetched -- up to
+  // `scanLimit` files, `concurrency` at a time -- to extract frontmatter tags
+  // and [[wikilink]] edges. `readText` is the mode's own content-fetcher
+  // (github blob fetch or local file read). Returns `{..., scanned, total}` so
+  // the caller can tell the user when the graph is partial.
+  async function buildGraphFromFiles(mdPaths, readText, scanLimit, concurrency) {
+    var linksByPath = {}, tagCounts = {}, topFolders = {}, tagsByPath = {};
     var byBareName = {};
     mdPaths.forEach(function (p) {
       byBareName[p.replace(/\.md$/i, '')] = p;
       var base = p.split('/').pop().replace(/\.md$/i, '');
       if (!(base in byBareName)) byBareName[base] = p;
+      var top = p.indexOf('/') === -1 ? '' : p.slice(0, p.indexOf('/'));
+      if (top) topFolders[top] = true;
     });
+    var toScan = scanLimit && mdPaths.length > scanLimit ? mdPaths.slice(0, scanLimit) : mdPaths;
     if (mdPaths.length > 300) {
-      console.warn('[vault-viewer] Building the graph from ' + mdPaths.length + ' markdown files, ' +
-        'fetched one at a time from GitHub -- this can take a while. If this repo has a pre-built ' +
-        'vault-index.json, use the connect screen\'s "Pre-built vault-index.json path" field instead for an instant load.');
+      console.warn('[vault-viewer] Building the graph by scanning ' + toScan.length +
+        (toScan.length < mdPaths.length ? ' of ' + mdPaths.length : '') + ' markdown files one blob at a time from GitHub -- ' +
+        'this can take a while' + (toScan.length < mdPaths.length ? ', and links/tags past the first ' + scanLimit + ' notes are skipped' : '') +
+        '. If this repo ships a pre-built vault-index.json, reconnect and pick it (or use the connect screen\'s index field) for an instant, complete graph.');
     }
     var scanned = 0;
-    await mapWithConcurrency(mdPaths, 8, async function (p) {
+    await mapWithConcurrency(toScan, concurrency || 8, async function (p) {
       var text;
       try { text = await readText(p); } catch (e) { scanned++; return; }
       scanned++;
-      if (mdPaths.length > 100 && scanned % 100 === 0) console.log('[vault-viewer] graph scan: ' + scanned + '/' + mdPaths.length);
+      if (toScan.length > 100 && scanned % 100 === 0) console.log('[vault-viewer] graph scan: ' + scanned + '/' + toScan.length);
       var tags = parseFrontmatterTags(text);
       tags.forEach(function (t) { tagCounts[t] = (tagCounts[t] || 0) + 1; });
-      var top = p.indexOf('/') === -1 ? '' : p.slice(0, p.indexOf('/'));
-      if (top) topFolders[top] = true;
-      nodesByPath[p] = { id: p, label: p.split('/').pop().replace(/\.md$/i, ''), kind: 'note', tags: tags };
+      tagsByPath[p] = tags;
       linksByPath[p] = extractWikilinks(text);
     });
-    var nodes = mdPaths.filter(function (p) { return nodesByPath[p]; }).map(function (p) { return nodesByPath[p]; });
+    // Nodes are the scanned files only -- rendering all of a huge repo's
+    // notes (this repo alone has ~7.4k) as an unlinked blob would swamp the
+    // force simulation without adding meaning past the cap. Within the cap
+    // the subgraph is coherent (its own tags + links); the caller warns that
+    // it's partial and points at a pre-built index for the whole thing.
+    var nodes = toScan.map(function (p) {
+      return { id: p, label: p.split('/').pop().replace(/\.md$/i, ''), kind: 'note', tags: tagsByPath[p] || [] };
+    });
     var edges = [], backlinks = {};
-    mdPaths.forEach(function (p) {
+    toScan.forEach(function (p) {
       (linksByPath[p] || []).forEach(function (target) {
         var resolved = byBareName[target] || byBareName[target.replace(/\.md$/i, '')];
         if (!resolved || resolved === p) return;
@@ -298,7 +317,7 @@
       return { query: 'path:' + folder + '/', color: hashGroupColor(folder), label: folder };
     });
     var tags = Object.keys(tagCounts).sort().map(function (t) { return { tag: t, count: tagCounts[t] }; });
-    return { nodes: nodes, edges: edges, backlinks: backlinks, tags: tags, communityGroups: communityGroups };
+    return { nodes: nodes, edges: edges, backlinks: backlinks, tags: tags, communityGroups: communityGroups, scanned: toScan.length, total: mdPaths.length };
   }
 
   function allMdPaths() {
@@ -316,14 +335,17 @@
   async function ensureGraphBuilt() {
     if (graphBuilt) return;
     var mdPaths = allMdPaths();
-    var g = await buildGraphFromFiles(mdPaths, fetchNoteContent);
+    // Local reads are free -- scan everything. GitHub blob fetches are not, so
+    // cap the scan (see MAX_GRAPH_SCAN) to keep a large auto-discover repo from
+    // churning forever / hitting secondary rate limits.
+    var g = await buildGraphFromFiles(mdPaths, fetchNoteContent, mode === 'local' ? 0 : MAX_GRAPH_SCAN);
     DATA.graph = { nodes: g.nodes, edges: g.edges };
     DATA.backlinks = g.backlinks;
     DATA.tags = g.tags;
     DATA.communityGroups = g.communityGroups;
     graphBuilt = true;
-    console.log('[vault-viewer] graph built: ' + g.nodes.length + '/' + mdPaths.length + ' notes, ' + g.edges.length + ' links.' +
-      (g.nodes.length < mdPaths.length ? ' ' + (mdPaths.length - g.nodes.length) + ' failed to fetch (see warnings above).' : ''));
+    console.log('[vault-viewer] graph built: ' + g.nodes.length + ' notes, ' + g.edges.length + ' links' +
+      (g.scanned < g.total ? ' (links/tags scanned for the first ' + g.scanned + ' of ' + g.total + ' notes -- load a pre-built vault-index.json for the complete graph).' : '.'));
   }
 
   // ---- GitHub mode ----
@@ -484,8 +506,14 @@
   async function detectIndexPaths(o, r, b, token) {
     owner = o; repo = r; branch = b; ghToken = token;
     reuseTreeResp = await ghApi('https://api.github.com/repos/' + o + '/' + r + '/git/trees/' + encodeURIComponent(b) + '?recursive=1');
+    // Match any file whose name ends in "vault-index.json" -- covers the plain
+    // `vault-index.json` (graphify exports) AND prefixed names like
+    // `wiki-vault-index.json` (the claude-obsidian wiki vault's own index),
+    // which an anchored `(^|/)vault-index.json` would miss because the char
+    // before "vault-index.json" is a '-', not a '/'. The [/_-] boundary keeps
+    // it from matching an unrelated `somethingvault-index.json`.
     return reuseTreeResp.tree
-      .filter(function (e) { return e.type === 'blob' && /(^|\/)vault-index\.json$/.test(e.path); })
+      .filter(function (e) { return e.type === 'blob' && /(^|[/_-])vault-index\.json$/.test(e.path); })
       .map(function (e) { return e.path; })
       .sort(function (x, y) { return x.split('/').length - y.split('/').length || x.length - y.length; });
   }
