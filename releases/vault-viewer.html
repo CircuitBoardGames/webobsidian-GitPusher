@@ -31,6 +31,8 @@
   var contentCache = {}; // path -> content, filled lazily as notes are opened
   var pendingChanges = {}; // github mode only: path -> {type:'created'|'modified'|'deleted', content?}
   var graphBuilt = false; // whether DATA.graph/backlinks/tags/communityGroups are populated yet
+  var graphIsPartial = false; // true when the graph shows only the first MAX_GRAPH_SCAN of a larger repo
+  var graphScanInfo = { shown: 0, total: 0 };
   var reuseTreeResp = null; // github: a tree fetched during index-detection, reused by connectGithub to avoid a second identical request
 
   // The app fires its initial /api/files/, /api/tags, etc. calls as soon as
@@ -319,8 +321,14 @@
         (backlinks[resolved] = backlinks[resolved] || []).push(p);
       });
     });
+    // The app colors a node when its group query is a substring of the node's
+    // label / id / a tag (GraphView.colorOf -- a naive `includes`, NOT a query
+    // parser). So the query must be a literal path fragment like "graphify-out/"
+    // that appears in node ids (which are full repo paths) -- a "path:…" prefix
+    // would match nothing. Trailing slash disambiguates sibling top-folders
+    // (e.g. "graphify-out/" vs "graphify-viewers-out/").
     var communityGroups = Object.keys(topFolders).sort().map(function (folder) {
-      return { query: 'path:' + folder + '/', color: hashGroupColor(folder), label: folder };
+      return { query: folder + '/', color: hashGroupColor(folder), label: folder };
     });
     var tags = Object.keys(tagCounts).sort().map(function (t) { return { tag: t, count: tagCounts[t] }; });
     return { nodes: nodes, edges: edges, backlinks: backlinks, tags: tags, communityGroups: communityGroups, scanned: toScan.length, total: mdPaths.length };
@@ -360,6 +368,9 @@
     DATA.tags = g.tags;
     DATA.communityGroups = g.communityGroups;
     graphBuilt = true;
+    graphIsPartial = g.scanned < g.total;
+    graphScanInfo = { shown: g.nodes.length, total: g.total };
+    updateGraphBanner();
     console.log('[vault-viewer] graph built: ' + g.nodes.length + ' notes, ' + g.edges.length + ' links' +
       (g.scanned < g.total ? ' (links/tags scanned for the first ' + g.scanned + ' of ' + g.total + ' notes -- load a pre-built vault-index.json for the complete graph).' : '.'));
   }
@@ -1099,16 +1110,58 @@
     }, 50);
   }
 
+  function graphHasNode(id) {
+    return !!(DATA && DATA.graph && DATA.graph.nodes &&
+      DATA.graph.nodes.some(function (n) { return n.id === id; }));
+  }
+
   document.addEventListener('click', function (e) {
     if (e.metaKey || e.ctrlKey || e.shiftKey) return;
     if (e.target.closest('.tree-rename')) return;
     var row = e.target.closest('.tree-row[data-path]');
     if (!row || row.classList.contains('folder')) return;
     if (!document.querySelector('.graph-view')) return;
+    var id = realPath(row.getAttribute('data-path'));
+    // Only hijack the click to fly to a node that actually exists on the graph.
+    // In browse-all/partial mode most files aren't on the (capped) graph -- for
+    // those, let the click fall through so the file opens normally instead of
+    // silently doing nothing trying to jump to a node that isn't there.
+    if (!graphHasNode(id)) return;
     e.preventDefault();
     e.stopPropagation();
-    flyToNodeInGraph(realPath(row.getAttribute('data-path')));
+    flyToNodeInGraph(id);
   }, true);
+
+  // ---------- Partial-graph banner (browse-all / capped scan only) ----------
+  // Tells the user, at the top of the graph view, that they're looking at a
+  // subset of the vault -- so a note missing from the graph reads as "not
+  // scanned yet," not "broken." Only shown when the scan was actually capped.
+  var GRAPH_BANNER_ID = 'vv-graph-partial-banner';
+  function updateGraphBanner() {
+    var gv = document.querySelector('.graph-view');
+    if (!gv) return;
+    var existing = gv.querySelector('#' + GRAPH_BANNER_ID);
+    if (!graphIsPartial) { if (existing) existing.remove(); return; }
+    if (existing) return;
+    if (getComputedStyle(gv).position === 'static') gv.style.position = 'relative';
+    var b = document.createElement('div');
+    b.id = GRAPH_BANNER_ID;
+    b.textContent = 'Showing ' + graphScanInfo.shown + ' of ' + graphScanInfo.total +
+      ' notes — this mode graphs only the first ' + graphScanInfo.shown +
+      ' files scanned, so not every note appears. Load a pre-built vault index for the complete graph.';
+    b.style.cssText = 'position:absolute;top:0;left:0;right:0;z-index:6;margin:0;padding:7px 12px;' +
+      'font:11px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#f0d9a0;' +
+      'background:rgba(60,50,20,0.92);border-bottom:1px solid rgba(210,153,34,0.5);' +
+      'text-align:center;pointer-events:none;';
+    gv.insertBefore(b, gv.firstChild);
+  }
+
+  // The graph view mounts/unmounts as the user navigates; (re)inject or remove
+  // the banner whenever the DOM changes. Cheap: one querySelector per batch.
+  var bannerObserver = new MutationObserver(function () { updateGraphBanner(); });
+  function startBannerObserver() {
+    if (document.body) bannerObserver.observe(document.body, { childList: true, subtree: true });
+  }
 
   // ---------- Connect screen ----------
   function savedConfig() {
@@ -1321,7 +1374,7 @@
     if (initialTab === 'github' && saved && saved.mode === 'github' && saved.token && !urlParams.owner) tryConnectGithub();
   }
 
-  function boot() { showGate(); buildChangesUI(); }
+  function boot() { showGate(); buildChangesUI(); startBannerObserver(); }
   if (document.body) boot();
   else document.addEventListener('DOMContentLoaded', boot);
 })();
