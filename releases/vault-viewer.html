@@ -33,6 +33,9 @@
   var graphBuilt = false; // whether DATA.graph/backlinks/tags/communityGroups are populated yet
   var graphIsPartial = false; // true when the graph shows only the first MAX_GRAPH_SCAN of a larger repo
   var graphScanInfo = { shown: 0, total: 0 };
+  var graphBuilding = false; // true while an auto-discover graph scan is in flight (drives the loading overlay)
+  var graphScanProgress = { scanned: 0, total: 0 }; // live scan counter for the loading overlay
+  var nodeColorByPath = {}; // path -> community color, for the file-tree bullets
   var reuseTreeResp = null; // github: a tree fetched during index-detection, reused by connectGithub to avoid a second identical request
   var lastUiState = null; // the app's own last-saved workspace (from its PUT /api/uistate/), so we can echo it back with groups without clobbering activePath/tabs
   var appWebSocket = null; // the app's (stubbed) WebSocket instance, used to push a live uistate update after a lazy graph build
@@ -364,6 +367,8 @@
         linksByPath[p] = extractWikilinks(text);
       } catch (e) { /* skip this note, keep building from the rest */ }
       scanned++;
+      graphScanProgress = { scanned: scanned, total: toScan.length };
+      if (scanned % 25 === 0) refreshShimUI(); // update the loading overlay's counter
       if (toScan.length > 100 && scanned % 100 === 0) console.log('[vault-viewer] graph scan: ' + scanned + '/' + toScan.length);
     });
     // Nodes are the scanned files only -- rendering all of a huge repo's
@@ -413,6 +418,9 @@
     if (graphBuilt) return;
     var mdPaths = allMdPaths();
     var g;
+    graphBuilding = true; // drives the "Building graph…" overlay
+    graphScanProgress = { scanned: 0, total: mode === 'local' ? mdPaths.length : Math.min(mdPaths.length, MAX_GRAPH_SCAN) };
+    refreshShimUI();
     // Never let a graph-build failure reject /api/graph -- that makes the app
     // fall back to a blank graph with no explanation. Mark built regardless so
     // it isn't retried on every Graph/Tags/Backlinks interaction.
@@ -431,9 +439,11 @@
     DATA.tags = g.tags;
     DATA.communityGroups = g.communityGroups;
     graphBuilt = true;
+    graphBuilding = false;
     graphIsPartial = g.scanned < g.total;
     graphScanInfo = { shown: g.nodes.length, total: g.total };
-    updateGraphBanner();
+    computeNodeColors(); // path -> community color, for the file-tree bullets
+    refreshShimUI(); // remove overlay, draw banner + tree bullets
     pushUiStateGroups(); // hand the app the community colors now that they exist
     console.log('[vault-viewer] graph built: ' + g.nodes.length + ' notes, ' + g.edges.length + ' links' +
       (g.scanned < g.total ? ' (links/tags scanned for the first ' + g.scanned + ' of ' + g.total + ' notes -- load a pre-built vault-index.json for the complete graph).' : '.'));
@@ -1261,11 +1271,117 @@
     gv.insertBefore(b, gv.firstChild);
   }
 
-  // The graph view mounts/unmounts as the user navigates; (re)inject or remove
-  // the banner whenever the DOM changes. Cheap: one querySelector per batch.
-  var bannerObserver = new MutationObserver(function () { updateGraphBanner(); });
-  function startBannerObserver() {
-    if (document.body) bannerObserver.observe(document.body, { childList: true, subtree: true });
+  // ---------- "Building graph…" overlay (browse-all lazy build only) ----------
+  // Auto-discover graph builds fetch hundreds of blobs and take a few seconds;
+  // show a centered spinner + live scan count so the wait reads as progress,
+  // not a hang. Appended to document.body (position:fixed) rather than into the
+  // React-owned graph view, so it can't disturb React's reconciliation.
+  var GRAPH_LOADING_ID = 'vv-graph-loading';
+  function updateGraphLoadingOverlay() {
+    var gv = document.querySelector('.graph-view');
+    var show = graphBuilding && !graphBuilt && !!gv;
+    var el = document.getElementById(GRAPH_LOADING_ID);
+    if (!show) { if (el) el.remove(); return; }
+    var wrap = gv.querySelector('.graph-canvas-wrap') || gv;
+    var r = wrap.getBoundingClientRect();
+    if (!el) {
+      el = document.createElement('div');
+      el.id = GRAPH_LOADING_ID;
+      el.innerHTML = '<div class="vv-gl-spinner"></div>' +
+        '<div class="vv-gl-title">Building graph…</div>' +
+        '<div class="vv-gl-sub"></div>';
+      document.body.appendChild(el);
+    }
+    var sub = el.querySelector('.vv-gl-sub');
+    if (sub) sub.textContent = graphScanProgress.total
+      ? graphScanProgress.scanned + ' / ' + graphScanProgress.total + ' notes scanned'
+      : 'reading the repository…';
+    el.style.left = Math.round(r.left + r.width / 2) + 'px';
+    el.style.top = Math.round(r.top + r.height / 2) + 'px';
+  }
+
+  // ---------- File-tree bullets colored by community ----------
+  // Files that are graph nodes get a bullet in their community color (matching
+  // the graph); files that aren't nodes keep their default (paperclip) icon.
+  // Driven by CSS keyed off a data attribute + a per-row custom property, so a
+  // React re-render of a row doesn't need us to rebuild its DOM -- we just
+  // re-stamp the attribute/property.
+  function applyTreeNodeBullets() {
+    if (!DATA || !DATA.graph || !DATA.graph.nodes || !Object.keys(nodeColorByPath).length) return;
+    var rows = document.querySelectorAll('.tree-row[data-path]');
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      if (row.classList.contains('folder')) continue;
+      var color = nodeColorByPath[row.getAttribute('data-path')];
+      if (color) {
+        if (row.getAttribute('data-vv-node') !== '1') row.setAttribute('data-vv-node', '1');
+        if (row.style.getPropertyValue('--vv-node-color') !== color) row.style.setProperty('--vv-node-color', color);
+      } else if (row.hasAttribute('data-vv-node')) {
+        row.removeAttribute('data-vv-node');
+        row.style.removeProperty('--vv-node-color');
+      }
+    }
+  }
+
+  // Recompute path->community-color from the built graph (each node carries its
+  // cluster's fixed-width `_group-cNNNN` tag; the index vaults use the same
+  // convention). Called once per build.
+  function computeNodeColors() {
+    nodeColorByPath = {};
+    if (!DATA || !DATA.graph || !DATA.communityGroups) return;
+    var colorByQuery = {};
+    DATA.communityGroups.forEach(function (g) { colorByQuery[g.query] = g.color; });
+    (DATA.graph.nodes || []).forEach(function (n) {
+      var tags = n.tags || [];
+      for (var t = 0; t < tags.length; t++) {
+        if (colorByQuery[tags[t]]) { nodeColorByPath[n.id] = colorByQuery[tags[t]]; break; }
+      }
+    });
+  }
+
+  // One-time stylesheet for the overlay + bullets.
+  function injectShimStyles() {
+    if (document.getElementById('vv-shim-styles')) return;
+    var st = document.createElement('style');
+    st.id = 'vv-shim-styles';
+    st.textContent =
+      '#' + GRAPH_LOADING_ID + '{position:fixed;transform:translate(-50%,-50%);z-index:50;pointer-events:none;' +
+      'display:flex;flex-direction:column;align-items:center;gap:10px;padding:18px 22px;border-radius:12px;' +
+      'background:rgba(20,20,24,0.82);border:1px solid rgba(255,255,255,0.12);box-shadow:0 8px 30px rgba(0,0,0,.45);' +
+      'font:13px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#e7e9ee;}' +
+      '#' + GRAPH_LOADING_ID + ' .vv-gl-title{font-weight:600;}' +
+      '#' + GRAPH_LOADING_ID + ' .vv-gl-sub{font-size:11px;color:#9aa0aa;}' +
+      '#' + GRAPH_LOADING_ID + ' .vv-gl-spinner{width:26px;height:26px;border-radius:50%;' +
+      'border:3px solid rgba(255,255,255,0.18);border-top-color:#6ea8fe;animation:vv-gl-spin 0.8s linear infinite;}' +
+      '@keyframes vv-gl-spin{to{transform:rotate(360deg);}}' +
+      // colored bullet: hide the default file icon glyph, draw a filled dot in its place
+      '.tree-row[data-vv-node="1"] > .twisty:not(.leaf) svg{display:none!important;}' +
+      '.tree-row[data-vv-node="1"] > .twisty:not(.leaf){position:relative;}' +
+      '.tree-row[data-vv-node="1"] > .twisty:not(.leaf)::after{content:"";position:absolute;top:50%;left:50%;' +
+      'transform:translate(-50%,-50%);width:8px;height:8px;border-radius:50%;background:var(--vv-node-color,#9aa0aa);}';
+    document.head.appendChild(st);
+  }
+
+  // The app re-renders constantly (hover, tree expand, etc.). Coalesce those
+  // mutations into a single rAF so the three shim overlays don't re-run per
+  // mutation. Cheap ops, but the tree pass touches every visible row.
+  var refreshPending = false;
+  function refreshShimUI() {
+    if (refreshPending) return;
+    refreshPending = true;
+    var run = function () {
+      refreshPending = false;
+      updateGraphBanner();
+      updateGraphLoadingOverlay();
+      applyTreeNodeBullets();
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run); else setTimeout(run, 16);
+  }
+
+  var shimObserver = new MutationObserver(refreshShimUI);
+  function startShimObserver() {
+    injectShimStyles();
+    if (document.body) shimObserver.observe(document.body, { childList: true, subtree: true });
   }
 
   // ---------- Connect screen ----------
@@ -1479,7 +1595,7 @@
     if (initialTab === 'github' && saved && saved.mode === 'github' && saved.token && !urlParams.owner) tryConnectGithub();
   }
 
-  function boot() { showGate(); buildChangesUI(); startBannerObserver(); }
+  function boot() { showGate(); buildChangesUI(); startShimObserver(); }
   if (document.body) boot();
   else document.addEventListener('DOMContentLoaded', boot);
 })();
