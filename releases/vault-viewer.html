@@ -1,37 +1,40 @@
 <!doctype html>
 <html lang="en">
   <head>
-<script>// Live-GitHub shim for the standalone WebObsidian vault viewer build.
+<script>// Live-vault shim for the standalone WebObsidian viewer build.
+// Two data-source modes, chosen on a connect screen -- nothing is
+// pre-filled with any particular identity, repo, or account:
+//  - GitHub repo: live-fetches from any repo you connect to (owner/repo/
+//    branch/token you provide). Optionally point it at a pre-built
+//    vault-index.json for instant load; otherwise it walks the repo tree
+//    via the GitHub API and builds the note graph lazily, on first use.
+//  - Local folder: reads and writes a folder on your own machine directly
+//    via the File System Access API's showDirectoryPicker() -- a real OS
+//    folder dialog, no network calls, no server, edits save to disk
+//    immediately.
 // Intercepts the app's own fetch() calls to its (nonexistent, offline) API
-// and answers them from graphify-out/obsidian/vault-index.json (tree,
-// graph edges, backlinks, tags) fetched once from the repo, plus per-note
-// content fetched lazily from GitHub on open -- nothing is embedded in
-// this HTML file itself. The real WebObsidian React app/UI is untouched,
-// only its network layer is faked.
+// and answers them from whichever source is connected. The real WebObsidian
+// React app/UI is untouched, only its network layer is faked.
 (function () {
-  var OWNER = 'J3fwt', REPO = 'Bots-AcesDeckbuilder', BRANCH = 'main';
-  var GH_KEY = 'vault-viewer-gh-config';
-  var VAULTS = {
-    wiki: { label: 'Wiki Vault', prefix: 'wiki-vault/wiki/', index: 'wiki-vault/wiki-vault-index.json' },
-    graphify: { label: 'Code Graph', prefix: 'graphify-out/obsidian/', index: 'graphify-out/obsidian/vault-index.json' },
-    viewers: { label: 'Viewers Graph', prefix: 'graphify-viewers-out/graphify-out/obsidian/', index: 'graphify-viewers-out/graphify-out/obsidian/vault-index.json' },
-  };
-  var VAULT_KEY_DEFAULT = 'wiki';
-  var vaultKey = VAULT_KEY_DEFAULT;
-  var VAULT_PREFIX = VAULTS[vaultKey].prefix;
+  var CONFIG_KEY = 'vault-viewer-config';
 
-  var DATA = null; // { tree, graph, backlinks, tags, communityGroups } from the vault's index.json
+  // ---- connection state ----
+  var mode = null; // 'github' | 'local'
+  var owner = '', repo = '', branch = 'main', ghToken = '';
+  var basePrefix = ''; // github mode: path prefix within the repo content lives under
+  var ghTreeByPath = null; // github mode: Map<repo-path, {sha,size}>
+  var dirHandle = null; // local mode: FileSystemDirectoryHandle (the connected root)
+  var fileHandles = {}; // local mode: vault-relative path -> FileSystemFileHandle
+
+  var DATA = null; // { tree, graph:{nodes,edges}, backlinks, tags, communityGroups }
   var contentCache = {}; // path -> content, filled lazily as notes are opened
-  // Wiki Vault only: a full snapshot of every note's content as of connect
-  // time, so "what changed" can be computed by diffing against contentCache
-  // rather than tracking every edit/rename/delete incrementally. null until
-  // prefetchWikiContent() runs (only for vaultKey === 'wiki').
-  var originalContent = null;
+  var pendingChanges = {}; // github mode only: path -> {type:'created'|'modified'|'deleted', content?}
+  var graphBuilt = false; // whether DATA.graph/backlinks/tags/communityGroups are populated yet
 
   // The app fires its initial /api/files/, /api/tags, etc. calls as soon as
-  // it mounts, before the user has had a chance to submit a token. Rather
+  // it mounts, before the user has had a chance to connect a source. Rather
   // than error those out (which the app has no retry path for), block them
-  // on this promise -- they simply resolve once the gate is dismissed,
+  // on this promise -- they simply resolve once a source is connected,
   // exactly like a slow network request.
   var resolveDataReady;
   var dataReady = new Promise(function (resolve) { resolveDataReady = resolve; });
@@ -54,11 +57,10 @@
     (node.children || []).forEach(function (c) { walkTree(c, cb); });
   }
 
-  // File nodes may carry a `diskPath` distinct from their tree `path`: the
-  // graphify vault is physically flat (one .md per graph node in a single
-  // directory) but its tree is virtually nested by each note's `source_file`
-  // frontmatter, purely for UI grouping -- see build_vault_index.py. Content
-  // must always be fetched from the note's real on-disk location.
+  // Index-mode DATA (a pre-built vault-index.json) may carry a `diskPath`
+  // distinct from a note's tree `path` -- e.g. graphify's vault is
+  // physically flat but virtually nested by frontmatter, purely for UI
+  // grouping. Content must always be fetched from the note's real location.
   var diskPathByPath = null;
   function realPath(path) {
     if (!diskPathByPath) {
@@ -75,18 +77,13 @@
     var found = null;
     walkTree(DATA.tree, function (c) {
       if (found || c.type !== 'file') return;
-      // Wikilinks always reference a note by its bare filename, never a
-      // folder-qualified path (graphify guarantees filename uniqueness
-      // across the flat vault), so match on `name`, not the virtual `path`.
       if (c.name.replace(/\.md$/i, '') === bare || c.path.replace(/\.md$/i, '') === bare || c.path === target) found = c.path;
     });
     return found;
   }
 
-  // In-session write support for New note/canvas/folder/Daily note: this is
-  // a live-fetch *viewer*, so nothing here ever reaches GitHub -- edits just
-  // update the in-memory tree/content so the rest of the session behaves
-  // like the note/folder really exists. Reloading the page loses them.
+  // ---- in-memory tree mutation helpers (mode-agnostic; callers also apply
+  // the mode-specific backing-store write alongside these) ----
   function ensureFolderPath(dirPath) {
     if (!dirPath) return DATA.tree;
     var parts = dirPath.split('/');
@@ -118,8 +115,6 @@
     }
   }
 
-  // Removes a node (file or folder, with all its descendants) from the
-  // in-memory tree, and drops any cached content under it.
   function removeTreeNode(path) {
     var removed = false;
     (function recurse(node) {
@@ -162,9 +157,6 @@
     return path === oldPrefix ? newPrefix : newPrefix + path.slice(oldPrefix.length);
   }
 
-  // Real tree move (not the previous no-op that just returned {ok:true}):
-  // relabels the node and every descendant's path/name, carries any cached
-  // content along to the new path(s), then re-parents under the target dir.
   function renameNode(from, to) {
     var found = findNodeAndParent(DATA.tree, from);
     if (!found) return false;
@@ -187,18 +179,111 @@
     return true;
   }
 
-  async function ghApi(url, token) {
-    var res = await fetch(url, { headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json' } });
+  // ---- markdown parsing helpers (shared by github auto-discover + local) ----
+  function parseFrontmatterTags(text) {
+    var m = /^---\r?\n([\s\S]*?)\r?\n---\r?\n/.exec(text);
+    if (!m) return [];
+    var block = /^tags:\r?\n((?:[ \t]*-[ \t].+\r?\n?)+)/m.exec(m[1]);
+    if (!block) return [];
+    return block[1].split(/\r?\n/).map(function (l) { return l.replace(/^[ \t]*-[ \t]*/, '').trim(); }).filter(Boolean);
+  }
+
+  function extractWikilinks(text) {
+    var out = [], re = /\[\[([^\]|#]+)/g, m;
+    while ((m = re.exec(text))) { var t = m[1].trim(); if (t) out.push(t); }
+    return out;
+  }
+
+  // Same deterministic hash-to-color algorithm as the real app's GraphView
+  // Groups feature (query text -> HSL -> hex) -- used here to color-code
+  // auto-discovered top-level folders as a generic community-ish grouping,
+  // since a repo with no pre-built vault-index.json has no community
+  // detection data to draw on.
+  function hashGroupColor(label) {
+    var h = 0;
+    for (var i = 0; i < label.length; i++) h = (h * 31 + label.charCodeAt(i)) >>> 0;
+    h = h % 360;
+    var s = 0.6, l = 0.55;
+    function k(n) { return (n + h / 30) % 12; }
+    var a = s * Math.min(l, 1 - l);
+    function f(n) { return l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1))); }
+    function toHex(x) { return Math.round(x * 255).toString(16).padStart(2, '0'); }
+    return '#' + toHex(f(0)) + toHex(f(8)) + toHex(f(4));
+  }
+
+  // Scans every markdown note's content to build the graph/backlinks/tags
+  // that would otherwise come from a pre-built vault-index.json. `readText`
+  // is the mode's own content-fetcher (github blob fetch or local file
+  // read) -- this is what makes the function usable by both modes.
+  async function buildGraphFromFiles(mdPaths, readText) {
+    var nodes = [], linksByPath = {}, tagCounts = {}, topFolders = {};
+    var byBareName = {};
+    mdPaths.forEach(function (p) {
+      byBareName[p.replace(/\.md$/i, '')] = p;
+      var base = p.split('/').pop().replace(/\.md$/i, '');
+      if (!(base in byBareName)) byBareName[base] = p;
+    });
+    for (var i = 0; i < mdPaths.length; i++) {
+      var p = mdPaths[i], text;
+      try { text = await readText(p); } catch (e) { continue; }
+      var tags = parseFrontmatterTags(text);
+      tags.forEach(function (t) { tagCounts[t] = (tagCounts[t] || 0) + 1; });
+      var top = p.indexOf('/') === -1 ? '' : p.slice(0, p.indexOf('/'));
+      if (top) topFolders[top] = true;
+      nodes.push({ id: p, label: p.split('/').pop().replace(/\.md$/i, ''), kind: 'note', tags: tags });
+      linksByPath[p] = extractWikilinks(text);
+    }
+    var edges = [], backlinks = {};
+    mdPaths.forEach(function (p) {
+      (linksByPath[p] || []).forEach(function (target) {
+        var resolved = byBareName[target] || byBareName[target.replace(/\.md$/i, '')];
+        if (!resolved || resolved === p) return;
+        edges.push({ source: p, target: resolved });
+        (backlinks[resolved] = backlinks[resolved] || []).push(p);
+      });
+    });
+    var communityGroups = Object.keys(topFolders).sort().map(function (folder) {
+      return { query: 'path:' + folder + '/', color: hashGroupColor(folder), label: folder };
+    });
+    var tags = Object.keys(tagCounts).sort().map(function (t) { return { tag: t, count: tagCounts[t] }; });
+    return { nodes: nodes, edges: edges, backlinks: backlinks, tags: tags, communityGroups: communityGroups };
+  }
+
+  function allMdPaths() {
+    var out = [];
+    walkTree(DATA.tree, function (c) { if (c.type === 'file' && /\.md$/i.test(c.path)) out.push(c.path); });
+    return out;
+  }
+
+  // Lazily builds DATA.graph/backlinks/tags/communityGroups on first actual
+  // need (Graph view, Tags pane, Backlinks panel, or a tag: search) rather
+  // than at connect time -- for a github auto-discover connection (no
+  // pre-built index) this means fetching every note's content once, which
+  // is fine for a personal vault but would be expensive against a huge repo
+  // if done eagerly on every connect regardless of whether it's ever used.
+  async function ensureGraphBuilt() {
+    if (graphBuilt) return;
+    var g = await buildGraphFromFiles(allMdPaths(), fetchNoteContent);
+    DATA.graph = { nodes: g.nodes, edges: g.edges };
+    DATA.backlinks = g.backlinks;
+    DATA.tags = g.tags;
+    DATA.communityGroups = g.communityGroups;
+    graphBuilt = true;
+  }
+
+  // ---- GitHub mode ----
+  async function ghApi(url) {
+    var res = await fetch(url, { headers: { Authorization: 'Bearer ' + ghToken, Accept: 'application/vnd.github+json' } });
     if (!res.ok) throw new Error('GitHub API ' + res.status + ': ' + url.replace(/^https:\/\/api\.github\.com/, ''));
     return res.json();
   }
 
-  // Used only by the Wiki Vault push-changes flow -- everything else in this
-  // shim is read-only. Requires a token with repo Contents write access.
-  async function ghApiWrite(url, token, method, body) {
+  // Used only by the push-changes flow -- everything else in this shim is
+  // read-only against GitHub. Requires a token with repo Contents write access.
+  async function ghApiWrite(url, method, body) {
     var res = await fetch(url, {
       method: method,
-      headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
+      headers: { Authorization: 'Bearer ' + ghToken, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
     if (!res.ok) {
@@ -215,27 +300,70 @@
     return new TextDecoder('utf-8').decode(bytes);
   }
 
-  async function ghBlobText(sha, token) {
-    var blob = await ghApi('https://api.github.com/repos/' + OWNER + '/' + REPO + '/git/blobs/' + sha, token);
+  async function ghBlobText(sha) {
+    var blob = await ghApi('https://api.github.com/repos/' + owner + '/' + repo + '/git/blobs/' + sha);
     return b64ToUtf8(blob.content);
   }
 
-  var config = null; // { token, treeByPath: Map<path, sha> }
-
-  async function fetchNoteContent(path) {
+  async function fetchNoteContentGithub(path) {
     if (contentCache[path] !== undefined) return contentCache[path];
-    var entry = config.treeByPath.get(VAULT_PREFIX + realPath(path));
+    var entry = ghTreeByPath.get(basePrefix + realPath(path));
     if (!entry) throw new Error('Note not found in repo tree: ' + path);
-    var content = await ghBlobText(entry.sha, config.token);
+    var content = await ghBlobText(entry.sha);
     contentCache[path] = content;
     return content;
   }
 
-  // "tag:foo" is a structured query over each note's real tag list, not text
-  // that appears literally in the file (frontmatter stores tags as a YAML
-  // list, never the string "tag:foo") -- GitHub code search would always
-  // return zero results for it. Answer it locally from the already-loaded
-  // graph nodes instead of hitting the search API at all.
+  function buildTreeFromGithubEntries(entries, prefix) {
+    var root = { name: repo, path: '', type: 'folder', children: [] };
+    var IGNORED = { '.git': 1, 'node_modules': 1 };
+    entries.forEach(function (e) {
+      if (e.type !== 'blob') return;
+      if (prefix && e.path.indexOf(prefix) !== 0) return;
+      var rel = prefix ? e.path.slice(prefix.length) : e.path;
+      if (!rel) return;
+      var parts = rel.split('/');
+      if (parts.some(function (p) { return p.charAt(0) === '.' || IGNORED[p]; })) return;
+      var node = root, acc = '';
+      for (var i = 0; i < parts.length - 1; i++) {
+        acc = acc ? acc + '/' + parts[i] : parts[i];
+        var child = node.children.filter(function (c) { return c.path === acc && c.type === 'folder'; })[0];
+        if (!child) { child = { name: parts[i], path: acc, type: 'folder', children: [] }; node.children.push(child); }
+        node = child;
+      }
+      var name = parts[parts.length - 1];
+      node.children.push({ name: name, path: rel, type: 'file', ext: (name.split('.').pop() || '').toLowerCase(), size: e.size });
+    });
+    return root;
+  }
+
+  // Mark a write against the connected GitHub repo's pending-changes set,
+  // diffed against the repo tree at connect time (not a full-vault content
+  // snapshot -- see the "incremental, not prefetch-all" note in the wiki
+  // decision this shim's rebuild is documented under).
+  function markWritten(path, content) {
+    contentCache[path] = content;
+    var existedInRepo = ghTreeByPath.has(basePrefix + path);
+    pendingChanges[path] = { type: existedInRepo ? 'modified' : 'created', content: content };
+  }
+
+  function markDeleted(path) {
+    var existedInRepo = ghTreeByPath.has(basePrefix + path);
+    if (!existedInRepo) delete pendingChanges[path]; // only ever existed this session -- nothing to push
+    else pendingChanges[path] = { type: 'deleted' };
+    delete contentCache[path];
+  }
+
+  async function markRenamed(from, to) {
+    // renameNode() already moved contentCache[from] -> contentCache[to] by
+    // the time this runs (if the note was ever opened this session); only
+    // fall back to a live GitHub fetch when it wasn't.
+    var content = contentCache[to];
+    if (content === undefined) content = await fetchNoteContentGithub(from).catch(function () { return ''; });
+    markDeleted(from);
+    markWritten(to, content);
+  }
+
   function searchTagLocal(tag) {
     var needle = tag.toLowerCase();
     return DATA.graph.nodes.filter(function (n) {
@@ -245,60 +373,141 @@
     });
   }
 
-  // GitHub's code search API gives us live full-text search across every
-  // note without prefetching all 6973 files' content.
-  async function searchVaultLive(q, limit) {
+  async function searchGithubLive(q, limit) {
     var tagMatch = /^tag:(.+)$/i.exec(q.trim());
-    if (tagMatch) return searchTagLocal(tagMatch[1]);
-    var query = encodeURIComponent(q + ' repo:' + OWNER + '/' + REPO + ' path:' + VAULT_PREFIX.replace(/\/$/, ''));
+    if (tagMatch) { await ensureGraphBuilt(); return searchTagLocal(tagMatch[1]); }
+    var query = encodeURIComponent(q + ' repo:' + owner + '/' + repo + (basePrefix ? ' path:' + basePrefix.replace(/\/$/, '') : ''));
     var res = await fetch('https://api.github.com/search/code?q=' + query + (limit ? '&per_page=' + limit : ''), {
-      headers: { Authorization: 'Bearer ' + config.token, Accept: 'application/vnd.github.text-match+json' },
+      headers: { Authorization: 'Bearer ' + ghToken, Accept: 'application/vnd.github.text-match+json' },
     });
     if (!res.ok) return [];
     var data = await res.json();
     return (data.items || []).map(function (item) {
-      var path = item.path.slice(VAULT_PREFIX.length);
+      var path = basePrefix && item.path.indexOf(basePrefix) === 0 ? item.path.slice(basePrefix.length) : item.path;
       var matches = item.text_matches || [];
       var snippet = matches.length ? matches[0].fragment : '';
       return { path: path, title: path.replace(/\.md$/i, ''), score: 1, tags: [], snippet: snippet };
     });
   }
 
-  // ---------- Wiki Vault editing: list + push changes ----------
-  // Eagerly fetches every note's content once at connect time (wiki-vault is
-  // small -- a few dozen notes) so "what changed" is a plain snapshot diff
-  // against contentCache, instead of hooking every write/rename/delete route
-  // to track deltas incrementally.
-  async function prefetchWikiContent() {
-    var paths = [];
-    walkTree(DATA.tree, function (c) { if (c.type === 'file') paths.push(c.path); });
-    for (var i = 0; i < paths.length; i++) {
-      try { await fetchNoteContent(paths[i]); } catch (e) { /* unreadable note -- skip, not diffable */ }
+  async function connectGithub(o, r, b, token, indexPath, prefix) {
+    owner = o; repo = r; branch = b; ghToken = token;
+    var treeResp = await ghApi('https://api.github.com/repos/' + o + '/' + r + '/git/trees/' + encodeURIComponent(b) + '?recursive=1');
+    ghTreeByPath = new Map(treeResp.tree.map(function (e) { return [e.path, e]; }));
+    if (indexPath) {
+      var entry = ghTreeByPath.get(indexPath);
+      if (!entry) throw new Error(indexPath + ' not found on this branch');
+      basePrefix = prefix || (indexPath.indexOf('/') === -1 ? '' : indexPath.slice(0, indexPath.lastIndexOf('/') + 1));
+      DATA = JSON.parse(await ghBlobText(entry.sha));
+      graphBuilt = true; // index.json already carries graph/backlinks/tags/communityGroups
+    } else {
+      basePrefix = prefix || '';
+      DATA = { tree: buildTreeFromGithubEntries(treeResp.tree, basePrefix), graph: { nodes: [], edges: [] }, backlinks: {}, tags: [], communityGroups: [] };
+      graphBuilt = false; // built lazily on first Graph/Tags/Backlinks/tag-search use
     }
-    originalContent = {};
-    Object.keys(contentCache).forEach(function (p) { originalContent[p] = contentCache[p]; });
+    mode = 'github';
+    contentCache = {};
+    pendingChanges = {};
+    diskPathByPath = null;
+    sessionStorage.setItem(CONFIG_KEY, JSON.stringify({ mode: 'github', owner: o, repo: r, branch: b, token: token, indexPath: indexPath || '', prefix: basePrefix }));
+    resolveDataReady();
+    refreshChangesUI();
   }
 
-  // Returns { path: { type: 'created'|'modified'|'deleted', content? } }.
-  // A path only shows up once its content has actually been fetched/edited
-  // (contentCache has it) -- an untouched note can't have changed.
-  function computePendingChanges() {
-    if (!originalContent) return {};
-    var current = {};
-    walkTree(DATA.tree, function (c) { if (c.type === 'file') current[c.path] = true; });
-    var changes = {};
-    Object.keys(current).forEach(function (p) {
-      var have = contentCache[p];
-      if (have === undefined) return;
-      if (!(p in originalContent)) changes[p] = { type: 'created', content: have };
-      else if (have !== originalContent[p]) changes[p] = { type: 'modified', content: have };
-    });
-    Object.keys(originalContent).forEach(function (p) {
-      if (!current[p]) changes[p] = { type: 'deleted' };
-    });
-    return changes;
+  // ---- Local folder mode (File System Access API) ----
+  async function walkLocalDir(handle, prefix, node) {
+    for await (var entry of handle.values()) {
+      if (entry.name.charAt(0) === '.' || entry.name === 'node_modules') continue;
+      var path = prefix ? prefix + '/' + entry.name : entry.name;
+      if (entry.kind === 'directory') {
+        var child = { name: entry.name, path: path, type: 'folder', children: [] };
+        node.children.push(child);
+        await walkLocalDir(entry, path, child);
+      } else {
+        fileHandles[path] = entry;
+        var file = await entry.getFile();
+        node.children.push({ name: entry.name, path: path, type: 'file', ext: (entry.name.split('.').pop() || '').toLowerCase(), size: file.size, mtime: file.lastModified });
+      }
+    }
   }
 
+  async function readLocalFile(path) {
+    if (contentCache[path] !== undefined) return contentCache[path];
+    var h = fileHandles[path];
+    if (!h) throw new Error('File not found: ' + path);
+    var text = await (await h.getFile()).text();
+    contentCache[path] = text;
+    return text;
+  }
+
+  async function getOrCreateDirHandle(dirPath, create) {
+    if (!dirPath) return dirHandle;
+    var parts = dirPath.split('/'), dir = dirHandle;
+    for (var i = 0; i < parts.length; i++) dir = await dir.getDirectoryHandle(parts[i], { create: !!create });
+    return dir;
+  }
+
+  async function writeLocalFile(path, content) {
+    var slash = path.lastIndexOf('/');
+    var dir = await getOrCreateDirHandle(slash === -1 ? '' : path.slice(0, slash), true);
+    var name = slash === -1 ? path : path.slice(slash + 1);
+    var h = await dir.getFileHandle(name, { create: true });
+    fileHandles[path] = h;
+    var writable = await h.createWritable();
+    await writable.write(content);
+    await writable.close();
+    contentCache[path] = content;
+  }
+
+  async function deleteLocalPath(path, isDir) {
+    var slash = path.lastIndexOf('/');
+    var dir = await getOrCreateDirHandle(slash === -1 ? '' : path.slice(0, slash), false);
+    var name = slash === -1 ? path : path.slice(slash + 1);
+    await dir.removeEntry(name, { recursive: !!isDir });
+    delete fileHandles[path];
+  }
+
+  async function renameLocal(from, to, isDir) {
+    if (isDir) {
+      // No native move for directories -- recursively copy every descendant
+      // file to its new path, then remove the old directory tree.
+      var found = findNodeAndParent(DATA.tree, from);
+      var files = [];
+      if (found) walkTree(found.node, function (c) { if (c.type === 'file') files.push(c.path); });
+      for (var i = 0; i < files.length; i++) {
+        var text = await readLocalFile(files[i]);
+        await writeLocalFile(movePrefix(from, to, files[i]), text);
+      }
+      await deleteLocalPath(from, true);
+    } else {
+      var content = await readLocalFile(from);
+      await writeLocalFile(to, content);
+      await deleteLocalPath(from, false);
+    }
+  }
+
+  async function connectLocal() {
+    dirHandle = await window.showDirectoryPicker();
+    mode = 'local';
+    fileHandles = {};
+    contentCache = {};
+    diskPathByPath = null;
+    var root = { name: dirHandle.name, path: '', type: 'folder', children: [] };
+    await walkLocalDir(dirHandle, '', root);
+    DATA = { tree: root, graph: { nodes: [], edges: [] }, backlinks: {}, tags: [], communityGroups: [] };
+    graphBuilt = false;
+    await ensureGraphBuilt(); // cheap/free for local reads -- do it eagerly, unlike github auto-discover
+    resolveDataReady();
+    refreshChangesUI();
+  }
+
+  async function fetchNoteContent(path) {
+    if (contentCache[path] !== undefined) return contentCache[path];
+    return mode === 'local' ? readLocalFile(path) : fetchNoteContentGithub(path);
+  }
+
+  // ---- Changes / push-PR panel (GitHub mode only -- local mode writes
+  // straight to disk, so there's nothing "pending" to show or push) ----
   function changeIcon(type) {
     return type === 'created' ? '+' : type === 'deleted' ? '−' : '~';
   }
@@ -329,64 +538,64 @@
 
   var changesBadgeEl = null, changesPanelEl = null;
 
-  function discardChange(path) {
-    var c = computePendingChanges()[path];
+  async function discardChange(path) {
+    var c = pendingChanges[path];
     if (!c) return;
-    if (c.type === 'deleted') {
-      var slash = path.lastIndexOf('/');
-      var name = slash === -1 ? path : path.slice(slash + 1);
-      var ext = (name.split('.').pop() || '').toLowerCase();
-      ensureFolderPath(dirOf(path)).children.push({ name: name, path: path, type: 'file', ext: ext, size: originalContent[path].length });
-      contentCache[path] = originalContent[path];
-    } else if (c.type === 'modified') {
-      contentCache[path] = originalContent[path];
-    } else if (c.type === 'created') {
+    delete pendingChanges[path];
+    if (c.type === 'created') {
       removeTreeNode(path);
+    } else if (c.type === 'modified') {
+      var entry = ghTreeByPath.get(basePrefix + path);
+      if (entry) contentCache[path] = await ghBlobText(entry.sha);
+    } else if (c.type === 'deleted') {
+      var entry2 = ghTreeByPath.get(basePrefix + path);
+      if (entry2) {
+        insertFileNode(path, entry2.size);
+        contentCache[path] = await ghBlobText(entry2.sha);
+      }
     }
     refreshChangesUI();
   }
 
   async function doPush(message) {
-    var changes = computePendingChanges();
-    var paths = Object.keys(changes);
+    var paths = Object.keys(pendingChanges);
     if (!paths.length || !changesPanelEl) return;
     var statusEl = changesPanelEl.querySelector('.vv-push-status');
     var pushBtn = changesPanelEl.querySelector('.vv-push-btn');
     pushBtn.disabled = true;
     statusEl.textContent = 'Pushing…';
     try {
-      var refData = await ghApi('https://api.github.com/repos/' + OWNER + '/' + REPO + '/git/ref/heads/' + encodeURIComponent(BRANCH), config.token);
+      var refData = await ghApi('https://api.github.com/repos/' + owner + '/' + repo + '/git/ref/heads/' + encodeURIComponent(branch));
       var baseSha = refData.object.sha;
-      var baseCommit = await ghApi('https://api.github.com/repos/' + OWNER + '/' + REPO + '/git/commits/' + baseSha, config.token);
+      var baseCommit = await ghApi('https://api.github.com/repos/' + owner + '/' + repo + '/git/commits/' + baseSha);
       var treeEntries = paths.map(function (p) {
-        var fullPath = VAULT_PREFIX + p;
-        if (changes[p].type === 'deleted') return { path: fullPath, mode: '100644', type: 'blob', sha: null };
-        return { path: fullPath, mode: '100644', type: 'blob', content: changes[p].content };
+        var fullPath = basePrefix + p;
+        if (pendingChanges[p].type === 'deleted') return { path: fullPath, mode: '100644', type: 'blob', sha: null };
+        return { path: fullPath, mode: '100644', type: 'blob', content: pendingChanges[p].content };
       });
-      var newTree = await ghApiWrite('https://api.github.com/repos/' + OWNER + '/' + REPO + '/git/trees', config.token, 'POST', {
+      var newTree = await ghApiWrite('https://api.github.com/repos/' + owner + '/' + repo + '/git/trees', 'POST', {
         base_tree: baseCommit.tree.sha, tree: treeEntries,
       });
-      var newCommit = await ghApiWrite('https://api.github.com/repos/' + OWNER + '/' + REPO + '/git/commits', config.token, 'POST', {
+      var newCommit = await ghApiWrite('https://api.github.com/repos/' + owner + '/' + repo + '/git/commits', 'POST', {
         message: message, tree: newTree.sha, parents: [baseSha],
       });
-      var branchName = 'vault-viewer/wiki-edits-' + Date.now();
-      await ghApiWrite('https://api.github.com/repos/' + OWNER + '/' + REPO + '/git/refs', config.token, 'POST', {
+      var branchName = 'vault-viewer/edits-' + Date.now();
+      await ghApiWrite('https://api.github.com/repos/' + owner + '/' + repo + '/git/refs', 'POST', {
         ref: 'refs/heads/' + branchName, sha: newCommit.sha,
       });
-      var body = 'Pushed from vault-viewer.html (Wiki Vault editor):\n\n' + paths.map(function (p) {
-        return '- ' + changeIcon(changes[p].type) + ' ' + p;
+      var body = 'Pushed from vault-viewer.html:\n\n' + paths.map(function (p) {
+        return '- ' + changeIcon(pendingChanges[p].type) + ' ' + p;
       }).join('\n');
-      var pr = await ghApiWrite('https://api.github.com/repos/' + OWNER + '/' + REPO + '/pulls', config.token, 'POST', {
-        title: message, head: branchName, base: BRANCH, body: body,
+      var pr = await ghApiWrite('https://api.github.com/repos/' + owner + '/' + repo + '/pulls', 'POST', {
+        title: message, head: branchName, base: branch, body: body,
       });
-      // This push's content is now the new baseline for these paths -- main
-      // itself is untouched (changes landed on branchName via a PR), but the
-      // *pending changes list* should go back to empty since there's nothing
-      // left un-pushed for what we just sent.
-      paths.forEach(function (p) {
-        if (changes[p].type === 'deleted') delete originalContent[p];
-        else originalContent[p] = changes[p].content;
-      });
+      // Landed on branchName via a PR, not on `branch` itself, so leave
+      // ghTreeByPath (the base-branch snapshot) alone -- we don't have the
+      // new blob shas from this response anyway. Just clear pendingChanges;
+      // a discard on a *later* edit of the same path falls back one step
+      // further (to this session's original content) rather than to what
+      // was just pushed, which is a minor quirk, not a correctness bug.
+      paths.forEach(function (p) { delete pendingChanges[p]; });
       statusEl.innerHTML = 'Pushed — <a href="' + pr.html_url + '" target="_blank" rel="noopener">PR #' + pr.number + '</a>';
       changesPanelEl.querySelector('.vv-commit-msg').value = '';
       renderChangesPanel();
@@ -398,10 +607,10 @@
 
   function renderChangesPanel() {
     if (!changesBadgeEl) return;
-    changesBadgeEl.style.display = vaultKey === 'wiki' && originalContent ? '' : 'none';
-    if (vaultKey !== 'wiki') return;
-    var changes = computePendingChanges();
-    var paths = Object.keys(changes).sort();
+    var show = mode === 'github' && DATA;
+    changesBadgeEl.style.display = show ? '' : 'none';
+    if (!show) return;
+    var paths = Object.keys(pendingChanges).sort();
     changesBadgeEl.textContent = paths.length ? ('Changes (' + paths.length + ')') : 'Changes';
     var list = changesPanelEl.querySelector('.vv-changes-list');
     var pushBtn = changesPanelEl.querySelector('.vv-push-btn');
@@ -412,7 +621,7 @@
       return;
     }
     list.innerHTML = paths.map(function (p) {
-      var c = changes[p];
+      var c = pendingChanges[p];
       var safePath = p.replace(/"/g, '&quot;');
       var displayPath = p.replace(/</g, '&lt;');
       return '<div class="vv-change-row" data-path="' + safePath + '">' +
@@ -422,13 +631,11 @@
         '</div>';
     }).join('');
     if (!msgInput.value) {
-      msgInput.value = 'wiki-vault: ' + paths.length + ' note' + (paths.length > 1 ? 's' : '') + ' via vault-viewer';
+      msgInput.value = paths.length + ' note' + (paths.length > 1 ? 's' : '') + ' via vault-viewer';
     }
   }
 
-  function refreshChangesUI() {
-    renderChangesPanel();
-  }
+  function refreshChangesUI() { renderChangesPanel(); }
 
   function buildChangesUI() {
     changesBadgeEl = document.createElement('button');
@@ -470,6 +677,7 @@
     });
   }
 
+  // ---- fetch() route table ----
   var routes = [
     [/^\/auth\/status$/, function () { return json({ passwordSet: true, mustChangePassword: false }); }],
     [/^\/auth\/me$/, function () { return json({ authenticated: true, mustChangePassword: false }); }],
@@ -480,13 +688,15 @@
 
     [/^\/api\/files\/$/, function (url, init) {
       if (init && init.method === 'DELETE') {
-        return dataReady.then(function () {
+        return dataReady.then(async function () {
           var path = getParam(url, 'path') || '';
+          var isDir = false;
+          var found = findNodeAndParent(DATA.tree, path);
+          if (found) isDir = found.node.type === 'folder';
           var removed = removeTreeNode(path);
+          if (removed && mode === 'github') markDeleted(path);
+          else if (removed && mode === 'local') await deleteLocalPath(path, isDir).catch(function () {});
           refreshChangesUI();
-          // No trash/restore flow here (no backend to hold it) -- a removal
-          // that actually happened is honestly "deleted permanently", not
-          // the "moved to trash" the app's toast defaults to otherwise.
           return json({ ok: true, deleted: removed ? path : undefined });
         });
       }
@@ -494,11 +704,12 @@
     }],
     [/^\/api\/files\/content$/, function (url, init) {
       if (init && init.method === 'PUT') {
-        return dataReady.then(function () {
+        return dataReady.then(async function () {
           var body = JSON.parse((init && init.body) || '{}');
           var content = body.content || '';
           insertFileNode(body.path, content.length);
-          contentCache[body.path] = content;
+          if (mode === 'github') markWritten(body.path, content);
+          else { contentCache[body.path] = content; await writeLocalFile(body.path, content).catch(function () {}); }
           refreshChangesUI();
           return json({ ok: true });
         });
@@ -513,16 +724,37 @@
       });
     }],
     [/^\/api\/files\/folder$/, function (url, init) {
-      return dataReady.then(function () {
+      return dataReady.then(async function () {
         var body = JSON.parse((init && init.body) || '{}');
         ensureFolderPath(body.path);
+        if (mode === 'local') await getOrCreateDirHandle(body.path, true).catch(function () {});
         return json({ ok: true });
       });
     }],
     [/^\/api\/files\/rename$/, function (url, init) {
-      return dataReady.then(function () {
+      return dataReady.then(async function () {
         var body = JSON.parse((init && init.body) || '{}');
+        var found = findNodeAndParent(DATA.tree, body.from);
+        var isDir = found && found.node.type === 'folder';
         var ok = renameNode(body.from, body.to);
+        if (ok && mode === 'github') {
+          if (isDir) {
+            // Folders aren't real git objects -- a folder rename is really
+            // every file underneath it individually moving. Walk the
+            // now-relabeled subtree and mark each one as its own rename.
+            var toNode = findNodeAndParent(DATA.tree, body.to);
+            var renamedFiles = [];
+            if (toNode) walkTree(toNode.node, function (c) { if (c.type === 'file') renamedFiles.push(c.path); });
+            for (var i = 0; i < renamedFiles.length; i++) {
+              var toPath = renamedFiles[i];
+              await markRenamed(movePrefix(body.to, body.from, toPath), toPath);
+            }
+          } else {
+            await markRenamed(body.from, body.to);
+          }
+        } else if (ok && mode === 'local') {
+          await renameLocal(body.from, body.to, isDir).catch(function () {});
+        }
         refreshChangesUI();
         return json({ ok: ok });
       });
@@ -535,29 +767,30 @@
       var q = getParam(url, 'q') || '';
       var limit = parseInt(getParam(url, 'limit') || '', 10) || undefined;
       if (!q) return json({ hits: [] });
-      return dataReady.then(function () { return searchVaultLive(q, limit); }).then(function (hits) { return json({ hits: hits }); });
+      return dataReady.then(function () {
+        return mode === 'local' ? searchLocal(q, limit) : searchGithubLive(q, limit);
+      }).then(function (hits) { return json({ hits: hits }); });
     }],
-    [/^\/api\/tags$/, function () { return dataReady.then(function () { return json({ tags: DATA.tags }); }); }],
+    [/^\/api\/tags$/, function () { return dataReady.then(ensureGraphBuilt).then(function () { return json({ tags: DATA.tags }); }); }],
     [/^\/api\/properties$/, function () { return json({ properties: [] }); }],
     [/^\/api\/property-types$/, function () { return json({ types: {} }); }],
     [/^\/api\/backlinks$/, function (url) {
       var path = getParam(url, 'path') || '';
-      return dataReady.then(function () { return json({ path: path, backlinks: DATA.backlinks[path] || [] }); });
+      return dataReady.then(ensureGraphBuilt).then(function () { return json({ path: path, backlinks: DATA.backlinks[path] || [] }); });
     }],
     [/^\/api\/resolve$/, function (url) {
       var target = getParam(url, 'target') || '';
       return dataReady.then(function () { return json({ target: target, path: resolveTarget(target) }); });
     }],
-    [/^\/api\/graph$/, function () { return dataReady.then(function () { return json(DATA.graph); }); }],
+    [/^\/api\/graph$/, function () { return dataReady.then(ensureGraphBuilt).then(function () { return json(DATA.graph); }); }],
     [/^\/api\/reindex$/, function () { return json({ ok: true }); }],
 
     [/^\/api\/uistate\//, function (url, init) {
       // Pre-populate the graph view's "Groups" with one color-coded entry
-      // per community/folder, matched via a `_group-*` tag every note
-      // carries -- the same mechanism real Obsidian users configure by
-      // hand for community coloring, just seeded automatically.
+      // per community/folder -- the same mechanism real Obsidian users
+      // configure by hand, just seeded automatically.
       if (init && init.method && init.method !== 'GET') return json({ ok: true });
-      return dataReady.then(function () {
+      return dataReady.then(ensureGraphBuilt).then(function () {
         if (!DATA.communityGroups || !DATA.communityGroups.length) return json({});
         return json({ graphSettings: { groups: DATA.communityGroups.map(function (g) { return { query: g.query, color: g.color }; }) } });
       });
@@ -570,6 +803,21 @@
     [/^\/api\/shares\//, function () { return json({ shares: [] }); }],
     [/^\/api\/plugins\//, function () { return json({ plugins: [] }); }],
   ];
+
+  function searchLocal(q, limit) {
+    var tagMatch = /^tag:(.+)$/i.exec(q.trim());
+    if (tagMatch) return searchTagLocal(tagMatch[1]);
+    var needle = q.toLowerCase();
+    var hits = [];
+    Object.keys(contentCache).forEach(function (p) {
+      if (!/\.md$/i.test(p)) return;
+      var text = contentCache[p];
+      var idx = text.toLowerCase().indexOf(needle);
+      if (idx === -1) return;
+      hits.push({ path: p, title: p.replace(/\.md$/i, ''), score: 1, tags: [], snippet: text.slice(Math.max(0, idx - 40), idx + 80) });
+    });
+    return hits.slice(0, limit || 50);
+  }
 
   var realFetch = window.fetch.bind(window);
   window.fetch = function (input, init) {
@@ -594,11 +842,11 @@
   window.WebSocket = FakeWebSocket;
 
   // window.confirm() is synchronous and blocking -- there's no way to swap
-  // in a nicer-looking dialog without converting every call site to
-  // await an async one. Since every edit in this viewer is already
-  // ephemeral (nothing writes back to GitHub; reloading the page restores
-  // the live vault), skip the confirmation step entirely rather than keep
-  // the native "this page says" browser chrome around it.
+  // in a nicer-looking dialog without converting every call site to await an
+  // async one. Local-mode deletes are real (hit disk), but so is a real
+  // Obsidian vault's delete -- and the risk is the same "reload doesn't
+  // bring it back" tradeoff any local file manager has. Skip the
+  // confirmation step rather than keep the native "this page says" chrome.
   window.confirm = function () { return true; };
 
   ['pushState', 'replaceState'].forEach(function (fn) {
@@ -610,10 +858,6 @@
 
   // ---------- Graph view: clicking a file in the sidebar tree flies to its
   // node instead of opening it ----------
-  // Reuses the graph view's own "Find node…" box rather than reaching into
-  // the (minified, React-internal) graph canvas component: type the target's
-  // exact note id, then click the one search result whose id matches -- the
-  // same interaction a user gets from typing and clicking by hand.
   function setNativeValue(el, value) {
     var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
     desc.set.call(el, value);
@@ -635,9 +879,6 @@
       if (match) {
         match.click();
       } else {
-        // No match -- e.g. the node is hidden by the graph's current filters
-        // (orphans/tags/existing-only). Clear the search box instead of
-        // leaving stale text with no visible result.
         setNativeValue(input, '');
         input.dispatchEvent(new Event('input', { bubbles: true }));
       }
@@ -645,114 +886,146 @@
   }
 
   document.addEventListener('click', function (e) {
-    if (e.metaKey || e.ctrlKey || e.shiftKey) return; // don't break multi-select
-    if (e.target.closest('.tree-rename')) return; // don't hijack the rename input
+    if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+    if (e.target.closest('.tree-rename')) return;
     var row = e.target.closest('.tree-row[data-path]');
     if (!row || row.classList.contains('folder')) return;
-    if (!document.querySelector('.graph-view')) return; // only while graph view is open
+    if (!document.querySelector('.graph-view')) return;
     e.preventDefault();
     e.stopPropagation();
     flyToNodeInGraph(realPath(row.getAttribute('data-path')));
   }, true);
 
-  // ---------- GitHub connect gate ----------
-  function ghSaved() {
-    try { return JSON.parse(sessionStorage.getItem(GH_KEY) || 'null'); } catch (e) { return null; }
+  // ---------- Connect screen ----------
+  function savedConfig() {
+    try { return JSON.parse(sessionStorage.getItem(CONFIG_KEY) || 'null'); } catch (e) { return null; }
   }
 
-  async function connect(owner, repo, branch, token, vault) {
-    OWNER = owner; REPO = repo; BRANCH = branch;
-    vaultKey = VAULTS[vault] ? vault : VAULT_KEY_DEFAULT;
-    VAULT_PREFIX = VAULTS[vaultKey].prefix;
-    var indexPath = VAULTS[vaultKey].index;
-    var tree = await ghApi('https://api.github.com/repos/' + owner + '/' + repo + '/git/trees/' + encodeURIComponent(branch) + '?recursive=1', token);
-    var treeByPath = new Map(tree.tree.map(function (e) { return [e.path, e]; }));
-    var indexEntry = treeByPath.get(indexPath);
-    if (!indexEntry) throw new Error(indexPath + ' not found on this branch');
-    DATA = JSON.parse(await ghBlobText(indexEntry.sha, token));
-    config = { token: token, treeByPath: treeByPath };
-    sessionStorage.setItem(GH_KEY, JSON.stringify({ owner: owner, repo: repo, branch: branch, token: token, vault: vaultKey }));
-    originalContent = null;
-    resolveDataReady();
-    if (vaultKey === 'wiki') await prefetchWikiContent();
-    refreshChangesUI();
+  // Non-secret connect-screen fields autofillable via URL query args (e.g.
+  // ?mode=github&owner=foo&repo=bar&branch=main), for scripted/shared
+  // setups -- mirrors the real app's login-screen ?vaultPath= autofill.
+  // The token is never read from the URL: query strings are logged by
+  // proxies/CDNs and linger in browser history.
+  function paramsFromUrl() {
+    var params = new URLSearchParams(window.location.search);
+    var out = {
+      mode: params.get('mode') || '',
+      owner: params.get('owner') || '',
+      repo: params.get('repo') || '',
+      branch: params.get('branch') || '',
+      index: params.get('index') || '',
+      prefix: params.get('prefix') || '',
+    };
+    var hadAny = Object.keys(out).some(function (k) { return out[k]; });
+    if (hadAny) {
+      ['mode', 'owner', 'repo', 'branch', 'index', 'prefix'].forEach(function (k) { params.delete(k); });
+      var rest = params.toString();
+      window.history.replaceState(null, '', window.location.pathname + (rest ? '?' + rest : ''));
+    }
+    return out;
+  }
+
+  function localFsaSupported() {
+    return typeof window.showDirectoryPicker === 'function';
   }
 
   function showGate() {
+    var urlParams = paramsFromUrl();
+    var saved = savedConfig();
+    var initialTab = urlParams.mode === 'local' && localFsaSupported() ? 'local' : 'github';
+
     var gate = document.createElement('div');
     gate.id = 'gh-gate';
     gate.innerHTML =
       '<style>' +
       '#gh-gate{position:fixed;inset:0;z-index:100000;background:#1e1e1e;display:flex;align-items:center;justify-content:center;font-family:-apple-system,sans-serif;}' +
-      '#gh-gate .card{width:100%;max-width:380px;background:#2a2a2a;border:1px solid #3a3a3a;border-radius:12px;padding:28px;color:#e7e9ee;}' +
+      '#gh-gate .card{width:100%;max-width:420px;background:#2a2a2a;border:1px solid #3a3a3a;border-radius:12px;padding:28px;color:#e7e9ee;}' +
       '#gh-gate h2{margin:0 0 6px;font-size:16px;}' +
-      '#gh-gate p{margin:0 0 18px;font-size:13px;color:#9a9a9a;}' +
+      '#gh-gate p{margin:0 0 14px;font-size:13px;color:#9a9a9a;}' +
       '#gh-gate label{display:block;font-size:11px;color:#9a9a9a;margin:10px 0 4px;}' +
       '#gh-gate input{width:100%;box-sizing:border-box;padding:8px 10px;border-radius:8px;border:1px solid #3a3a3a;background:#1e1e1e;color:#e7e9ee;font-size:13px;}' +
-      '#gh-gate .vault-choice{display:flex;gap:8px;margin-top:4px;}' +
-      '#gh-gate .vault-option{flex:1;display:flex;align-items:center;gap:6px;padding:8px 10px;border-radius:8px;border:1px solid #3a3a3a;cursor:pointer;font-size:12px;}' +
-      '#gh-gate .vault-option.selected{border-color:#6ea8fe;background:rgba(110,168,254,0.1);}' +
-      '#gh-gate .vault-option input{width:auto;}' +
-      '#gh-gate button{margin-top:16px;width:100%;padding:9px;border:none;border-radius:8px;background:#6ea8fe;color:#0b0b0b;font-size:13px;font-weight:600;cursor:pointer;}' +
-      '#gh-gate button:disabled{opacity:0.5;cursor:default;}' +
+      '#gh-gate .tabs{display:flex;gap:8px;margin-bottom:16px;}' +
+      '#gh-gate .tab{flex:1;padding:8px 10px;border-radius:8px;border:1px solid #3a3a3a;cursor:pointer;font-size:12px;text-align:center;}' +
+      '#gh-gate .tab.selected{border-color:#6ea8fe;background:rgba(110,168,254,0.1);}' +
+      '#gh-gate .panel{display:none;}' +
+      '#gh-gate .panel.active{display:block;}' +
+      '#gh-gate details{margin-top:10px;}' +
+      '#gh-gate summary{font-size:11px;color:#9a9a9a;cursor:pointer;}' +
+      '#gh-gate button.primary{margin-top:16px;width:100%;padding:9px;border:none;border-radius:8px;background:#6ea8fe;color:#0b0b0b;font-size:13px;font-weight:600;cursor:pointer;}' +
+      '#gh-gate button.primary:disabled{opacity:0.5;cursor:default;}' +
       '#gh-gate .error{color:#e5484d;font-size:12px;margin-top:10px;min-height:16px;}' +
+      '#gh-gate .local-note{font-size:11px;color:#9a9a9a;margin-top:8px;}' +
       '</style>' +
       '<div class="card">' +
-      '<h2>Connect to GitHub</h2>' +
-      '<p>This viewer reads the live vault from your repo -- nothing is embedded in this file. The token is kept only in this tab\'s sessionStorage.</p>' +
-      '<label>Vault</label>' +
-      '<div class="vault-choice">' +
-      '<label class="vault-option" data-vault="wiki"><input type="radio" name="gh-vault" value="wiki" checked />' + VAULTS.wiki.label + '</label>' +
-      '<label class="vault-option" data-vault="graphify"><input type="radio" name="gh-vault" value="graphify" />' + VAULTS.graphify.label + '</label>' +
-      '<label class="vault-option" data-vault="viewers"><input type="radio" name="gh-vault" value="viewers" />' + VAULTS.viewers.label + '</label>' +
+      '<h2>Open a vault</h2>' +
+      '<p>Nothing is embedded in this file -- connect a GitHub repo (live-fetched) or a local folder (read/written directly via your browser, no network at all).</p>' +
+      '<div class="tabs">' +
+      '<div class="tab" data-tab="github">GitHub repo</div>' +
+      '<div class="tab" data-tab="local">Local folder</div>' +
       '</div>' +
-      '<label>Owner</label><input id="gh-owner" value="' + OWNER + '" autocomplete="off" />' +
-      '<label>Repo</label><input id="gh-repo" value="' + REPO + '" autocomplete="off" />' +
-      '<label>Branch</label><input id="gh-branch" value="' + BRANCH + '" autocomplete="off" />' +
+      '<div class="panel" data-panel="github">' +
+      '<label>Owner</label><input id="gh-owner" autocomplete="off" placeholder="e.g. octocat" />' +
+      '<label>Repo</label><input id="gh-repo" autocomplete="off" placeholder="e.g. my-notes" />' +
+      '<label>Branch</label><input id="gh-branch" autocomplete="off" placeholder="main" />' +
       '<label>Personal access token</label><input id="gh-token" type="password" autocomplete="off" placeholder="ghp_&hellip;" />' +
-      '<p style="margin:6px 0 0;font-size:11px;">Read-only (repo:read) is enough to browse. Editing the Wiki Vault and pushing changes needs a token with Contents write access instead -- editing is only offered for that vault, and any push opens a PR rather than committing directly.</p>' +
-      '<button id="gh-connect">Connect</button>' +
+      '<details><summary>Advanced (optional)</summary>' +
+      '<label>Pre-built vault-index.json path</label><input id="gh-index" autocomplete="off" placeholder="blank = auto-discover from the repo tree" />' +
+      '<label>Content path prefix</label><input id="gh-prefix" autocomplete="off" placeholder="blank = repo root" />' +
+      '</details>' +
+      '<p style="margin:6px 0 0;font-size:11px;">Read-only (repo:read) is enough to browse. Editing needs a token with Contents write access -- any push opens a pull request rather than committing directly.</p>' +
+      '<button class="primary" id="gh-connect">Connect</button>' +
+      '</div>' +
+      '<div class="panel" data-panel="local">' +
+      (localFsaSupported()
+        ? '<p style="margin-top:0;">Pick a folder on this device. Reads and edits go straight to those files -- there\'s no server and no upload.</p>' +
+          '<button class="primary" id="local-connect">Choose folder…</button>' +
+          '<p class="local-note">You\'ll need to re-pick the folder each time you reload this page (browsers don\'t let a page remember folder access across reloads).</p>'
+        : '<p style="margin-top:0;">Your browser doesn\'t support the File System Access API needed for local folders. Try a recent Chrome, Edge, or another Chromium-based browser.</p>') +
+      '</div>' +
       '<div class="error" id="gh-error"></div>' +
       '</div>';
     document.body.appendChild(gate);
 
-    var vaultOptions = gate.querySelectorAll('.vault-option');
-    function setVaultSelection(key) {
-      vaultOptions.forEach(function (el) {
-        var on = el.getAttribute('data-vault') === key;
-        el.classList.toggle('selected', on);
-        el.querySelector('input').checked = on;
-      });
+    var tabs = gate.querySelectorAll('.tab');
+    var panels = gate.querySelectorAll('.panel');
+    function selectTab(key) {
+      tabs.forEach(function (t) { t.classList.toggle('selected', t.getAttribute('data-tab') === key); });
+      panels.forEach(function (p) { p.classList.toggle('active', p.getAttribute('data-panel') === key); });
     }
-    vaultOptions.forEach(function (el) {
-      el.addEventListener('click', function () { setVaultSelection(el.getAttribute('data-vault')); });
-    });
+    tabs.forEach(function (t) { t.addEventListener('click', function () { selectTab(t.getAttribute('data-tab')); }); });
+    selectTab(initialTab);
 
-    var saved = ghSaved();
-    if (saved) {
+    if (urlParams.owner) gate.querySelector('#gh-owner').value = urlParams.owner;
+    if (urlParams.repo) gate.querySelector('#gh-repo').value = urlParams.repo;
+    if (urlParams.branch) gate.querySelector('#gh-branch').value = urlParams.branch;
+    if (urlParams.index) gate.querySelector('#gh-index').value = urlParams.index;
+    if (urlParams.prefix) gate.querySelector('#gh-prefix').value = urlParams.prefix;
+    if (saved && saved.mode === 'github' && !urlParams.owner) {
       gate.querySelector('#gh-owner').value = saved.owner;
       gate.querySelector('#gh-repo').value = saved.repo;
       gate.querySelector('#gh-branch').value = saved.branch;
       gate.querySelector('#gh-token').value = saved.token;
-      setVaultSelection(VAULTS[saved.vault] ? saved.vault : VAULT_KEY_DEFAULT);
-    } else {
-      setVaultSelection(VAULT_KEY_DEFAULT);
+      gate.querySelector('#gh-index').value = saved.indexPath || '';
+      gate.querySelector('#gh-prefix').value = saved.prefix || '';
     }
+    if (!gate.querySelector('#gh-branch').value) gate.querySelector('#gh-branch').value = 'main';
 
     var btn = gate.querySelector('#gh-connect');
     var errorEl = gate.querySelector('#gh-error');
 
-    async function tryConnect() {
-      var owner = gate.querySelector('#gh-owner').value.trim();
-      var repo = gate.querySelector('#gh-repo').value.trim();
-      var branch = gate.querySelector('#gh-branch').value.trim();
+    async function tryConnectGithub() {
+      var o = gate.querySelector('#gh-owner').value.trim();
+      var r = gate.querySelector('#gh-repo').value.trim();
+      var b = gate.querySelector('#gh-branch').value.trim() || 'main';
       var token = gate.querySelector('#gh-token').value.trim();
-      var vault = gate.querySelector('input[name="gh-vault"]:checked').value;
+      var indexPath = gate.querySelector('#gh-index').value.trim();
+      var prefix = gate.querySelector('#gh-prefix').value.trim();
+      if (!o || !r) { errorEl.textContent = 'Owner and repo are required.'; return; }
       errorEl.textContent = '';
       btn.disabled = true;
       btn.textContent = 'Connecting…';
       try {
-        await connect(owner, repo, branch, token, vault);
+        await connectGithub(o, r, b, token, indexPath, prefix);
         gate.remove();
       } catch (err) {
         errorEl.textContent = err.message;
@@ -761,9 +1034,27 @@
       }
     }
 
-    btn.addEventListener('click', tryConnect);
-    gate.querySelector('#gh-token').addEventListener('keydown', function (e) { if (e.key === 'Enter') tryConnect(); });
-    if (saved && saved.token) tryConnect();
+    btn.addEventListener('click', tryConnectGithub);
+    gate.querySelector('#gh-token').addEventListener('keydown', function (e) { if (e.key === 'Enter') tryConnectGithub(); });
+
+    var localBtn = gate.querySelector('#local-connect');
+    if (localBtn) {
+      localBtn.addEventListener('click', async function () {
+        errorEl.textContent = '';
+        localBtn.disabled = true;
+        localBtn.textContent = 'Opening…';
+        try {
+          await connectLocal();
+          gate.remove();
+        } catch (err) {
+          if (err && err.name !== 'AbortError') errorEl.textContent = err.message;
+          localBtn.disabled = false;
+          localBtn.textContent = 'Choose folder…';
+        }
+      });
+    }
+
+    if (initialTab === 'github' && saved && saved.mode === 'github' && saved.token && !urlParams.owner) tryConnectGithub();
   }
 
   function boot() { showGate(); buildChangesUI(); }
