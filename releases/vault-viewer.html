@@ -286,15 +286,21 @@
         '. If this repo ships a pre-built vault-index.json, reconnect and pick it (or use the connect screen\'s index field) for an instant, complete graph.');
     }
     var scanned = 0;
+    // The ENTIRE body is guarded, not just the fetch: a single unreadable or
+    // pathological note (bad content, oversized blob, a parser edge case) must
+    // never reject the whole scan -- an unhandled throw here propagates out of
+    // Promise.all, ensureGraphBuilt rejects, and the app falls back to an empty
+    // graph, i.e. "browse all generates nothing." One bad file drops itself.
     await mapWithConcurrency(toScan, concurrency || 8, async function (p) {
-      var text;
-      try { text = await readText(p); } catch (e) { scanned++; return; }
+      try {
+        var text = await readText(p);
+        var tags = parseFrontmatterTags(text);
+        tags.forEach(function (t) { tagCounts[t] = (tagCounts[t] || 0) + 1; });
+        tagsByPath[p] = tags;
+        linksByPath[p] = extractWikilinks(text);
+      } catch (e) { /* skip this note, keep building from the rest */ }
       scanned++;
       if (toScan.length > 100 && scanned % 100 === 0) console.log('[vault-viewer] graph scan: ' + scanned + '/' + toScan.length);
-      var tags = parseFrontmatterTags(text);
-      tags.forEach(function (t) { tagCounts[t] = (tagCounts[t] || 0) + 1; });
-      tagsByPath[p] = tags;
-      linksByPath[p] = extractWikilinks(text);
     });
     // Nodes are the scanned files only -- rendering all of a huge repo's
     // notes (this repo alone has ~7.4k) as an unlinked blob would swamp the
@@ -335,10 +341,20 @@
   async function ensureGraphBuilt() {
     if (graphBuilt) return;
     var mdPaths = allMdPaths();
-    // Local reads are free -- scan everything. GitHub blob fetches are not, so
-    // cap the scan (see MAX_GRAPH_SCAN) to keep a large auto-discover repo from
-    // churning forever / hitting secondary rate limits.
-    var g = await buildGraphFromFiles(mdPaths, fetchNoteContent, mode === 'local' ? 0 : MAX_GRAPH_SCAN);
+    var g;
+    // Never let a graph-build failure reject /api/graph -- that makes the app
+    // fall back to a blank graph with no explanation. Mark built regardless so
+    // it isn't retried on every Graph/Tags/Backlinks interaction.
+    try {
+      // Local reads are free -- scan everything. GitHub blob fetches are not,
+      // so cap the scan (see MAX_GRAPH_SCAN) to keep a large auto-discover repo
+      // from churning forever / hitting secondary rate limits.
+      g = await buildGraphFromFiles(mdPaths, fetchNoteContent, mode === 'local' ? 0 : MAX_GRAPH_SCAN);
+    } catch (e) {
+      console.error('[vault-viewer] graph build failed: ' + (e && e.message) + ' -- showing notes without links.');
+      g = { nodes: mdPaths.map(function (p) { return { id: p, label: p.split('/').pop().replace(/\.md$/i, ''), kind: 'note', tags: [] }; }),
+            edges: [], backlinks: {}, tags: [], communityGroups: [], scanned: 0, total: mdPaths.length };
+    }
     DATA.graph = { nodes: g.nodes, edges: g.edges };
     DATA.backlinks = g.backlinks;
     DATA.tags = g.tags;
@@ -518,6 +534,42 @@
       .sort(function (x, y) { return x.split('/').length - y.split('/').length || x.length - y.length; });
   }
 
+  // The content a pre-built index describes doesn't necessarily live in the
+  // same directory as the index file. The wiki vault's index sits at
+  // wiki-vault/wiki-vault-index.json, but its notes are under wiki-vault/wiki/
+  // (the index's own tree paths are `conventions/…`, `decisions/…`, i.e.
+  // relative to wiki-vault/wiki/, not to the index file). Assuming the index's
+  // directory is the content root then makes every note "not found in repo
+  // tree" and unopenable. Instead, derive the real prefix by taking a few of
+  // the index's own file paths (their `diskPath` when present -- graphify's
+  // virtual-path-vs-real-disk split) and finding the single prefix under which
+  // they all exist in the actual repo tree. Fall back to the index's directory
+  // when nothing matches (e.g. content genuinely co-located, like graphify).
+  function deriveContentPrefix(indexTree, fallback) {
+    var samples = [];
+    (function walk(n) {
+      if (samples.length >= 6) return;
+      if (n.type === 'file') { var p = n.diskPath || n.path; if (p && /\.md$/i.test(p)) samples.push(p); }
+      (n.children || []).forEach(walk);
+    })(indexTree);
+    if (!samples.length) return fallback;
+    var first = samples[0];
+    var candidates = [];
+    ghTreeByPath.forEach(function (_e, key) {
+      if (key === first) { candidates.push(''); return; }
+      if (key.length > first.length &&
+          key.slice(key.length - first.length) === first &&
+          key.charAt(key.length - first.length - 1) === '/') {
+        candidates.push(key.slice(0, key.length - first.length));
+      }
+    });
+    for (var i = 0; i < candidates.length; i++) {
+      var pfx = candidates[i];
+      if (samples.every(function (s) { return ghTreeByPath.has(pfx + s); })) return pfx;
+    }
+    return fallback;
+  }
+
   async function connectGithub(o, r, b, token, indexPath, prefix) {
     owner = o; repo = r; branch = b; ghToken = token;
     var treeResp;
@@ -527,8 +579,9 @@
     if (indexPath) {
       var entry = ghTreeByPath.get(indexPath);
       if (!entry) throw new Error(indexPath + ' not found on this branch');
-      basePrefix = prefix || (indexPath.indexOf('/') === -1 ? '' : indexPath.slice(0, indexPath.lastIndexOf('/') + 1));
+      var indexDir = indexPath.indexOf('/') === -1 ? '' : indexPath.slice(0, indexPath.lastIndexOf('/') + 1);
       DATA = JSON.parse(await ghBlobText(entry.sha));
+      basePrefix = prefix || deriveContentPrefix(DATA.tree, indexDir);
       graphBuilt = true; // index.json already carries graph/backlinks/tags/communityGroups
     } else {
       basePrefix = prefix || '';
