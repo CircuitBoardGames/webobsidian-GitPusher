@@ -211,28 +211,55 @@
     return '#' + toHex(f(0)) + toHex(f(8)) + toHex(f(4));
   }
 
+  // Runs `fn` over `items` with at most `limit` in flight at once -- plain
+  // sequential fetching of hundreds of GitHub blobs (one round trip each) is
+  // slow enough to look like the graph silently isn't building at all.
+  async function mapWithConcurrency(items, limit, fn) {
+    var next = 0;
+    async function worker() {
+      while (next < items.length) {
+        var i = next++;
+        await fn(items[i], i);
+      }
+    }
+    var workers = [];
+    for (var w = 0; w < Math.min(limit, items.length); w++) workers.push(worker());
+    await Promise.all(workers);
+  }
+
   // Scans every markdown note's content to build the graph/backlinks/tags
   // that would otherwise come from a pre-built vault-index.json. `readText`
   // is the mode's own content-fetcher (github blob fetch or local file
-  // read) -- this is what makes the function usable by both modes.
+  // read) -- this is what makes the function usable by both modes. Fetches
+  // up to 8 notes concurrently rather than one at a time, and logs progress
+  // for large scans so a slow (not broken) build is visible in devtools.
   async function buildGraphFromFiles(mdPaths, readText) {
-    var nodes = [], linksByPath = {}, tagCounts = {}, topFolders = {};
+    var nodesByPath = {}, linksByPath = {}, tagCounts = {}, topFolders = {};
     var byBareName = {};
     mdPaths.forEach(function (p) {
       byBareName[p.replace(/\.md$/i, '')] = p;
       var base = p.split('/').pop().replace(/\.md$/i, '');
       if (!(base in byBareName)) byBareName[base] = p;
     });
-    for (var i = 0; i < mdPaths.length; i++) {
-      var p = mdPaths[i], text;
-      try { text = await readText(p); } catch (e) { continue; }
+    if (mdPaths.length > 300) {
+      console.warn('[vault-viewer] Building the graph from ' + mdPaths.length + ' markdown files, ' +
+        'fetched one at a time from GitHub -- this can take a while. If this repo has a pre-built ' +
+        'vault-index.json, use the connect screen\'s "Pre-built vault-index.json path" field instead for an instant load.');
+    }
+    var scanned = 0;
+    await mapWithConcurrency(mdPaths, 8, async function (p) {
+      var text;
+      try { text = await readText(p); } catch (e) { scanned++; return; }
+      scanned++;
+      if (mdPaths.length > 100 && scanned % 100 === 0) console.log('[vault-viewer] graph scan: ' + scanned + '/' + mdPaths.length);
       var tags = parseFrontmatterTags(text);
       tags.forEach(function (t) { tagCounts[t] = (tagCounts[t] || 0) + 1; });
       var top = p.indexOf('/') === -1 ? '' : p.slice(0, p.indexOf('/'));
       if (top) topFolders[top] = true;
-      nodes.push({ id: p, label: p.split('/').pop().replace(/\.md$/i, ''), kind: 'note', tags: tags });
+      nodesByPath[p] = { id: p, label: p.split('/').pop().replace(/\.md$/i, ''), kind: 'note', tags: tags };
       linksByPath[p] = extractWikilinks(text);
-    }
+    });
+    var nodes = mdPaths.filter(function (p) { return nodesByPath[p]; }).map(function (p) { return nodesByPath[p]; });
     var edges = [], backlinks = {};
     mdPaths.forEach(function (p) {
       (linksByPath[p] || []).forEach(function (target) {
@@ -263,18 +290,51 @@
   // if done eagerly on every connect regardless of whether it's ever used.
   async function ensureGraphBuilt() {
     if (graphBuilt) return;
-    var g = await buildGraphFromFiles(allMdPaths(), fetchNoteContent);
+    var mdPaths = allMdPaths();
+    var g = await buildGraphFromFiles(mdPaths, fetchNoteContent);
     DATA.graph = { nodes: g.nodes, edges: g.edges };
     DATA.backlinks = g.backlinks;
     DATA.tags = g.tags;
     DATA.communityGroups = g.communityGroups;
     graphBuilt = true;
+    console.log('[vault-viewer] graph built: ' + g.nodes.length + '/' + mdPaths.length + ' notes, ' + g.edges.length + ' links.' +
+      (g.nodes.length < mdPaths.length ? ' ' + (mdPaths.length - g.nodes.length) + ' failed to fetch (see warnings above).' : ''));
   }
 
   // ---- GitHub mode ----
+  // GitHub returns 404 (not 403) for a private repo the token can't see --
+  // deliberately, to avoid leaking whether a private repo exists at all --
+  // so a 404 on the very first request is the single most common failure
+  // mode for anyone connecting to their own private repo. Give it an actual
+  // hint instead of a bare status code.
+  function ghErrorHint(status) {
+    if (status === 404) {
+      return 'repo/branch not found, or -- most likely for a private repo -- your token doesn\'t have access to it. ' +
+        'Classic tokens need the full "repo" scope (not "public_repo"); fine-grained tokens need this repo explicitly ' +
+        'selected under Repository access with Contents: Read. If the org enforces SSO, the token also needs to be ' +
+        'authorized for that org separately (GitHub → Settings → Developer settings → your token → "Enable SSO").';
+    }
+    if (status === 401) return 'invalid or expired token.';
+    if (status === 403) return 'rate-limited, or the token lacks the required scope.';
+    return '';
+  }
+
+  // An empty Bearer token ("Authorization: Bearer ") is a malformed
+  // credential, not "no credential" -- GitHub rejects it outright rather
+  // than falling back to anonymous access. Omit the header entirely when no
+  // token was given, so public repos genuinely work token-free.
+  function ghHeaders(extra) {
+    var headers = Object.assign({ Accept: 'application/vnd.github+json' }, extra || {});
+    if (ghToken) headers.Authorization = 'Bearer ' + ghToken;
+    return headers;
+  }
+
   async function ghApi(url) {
-    var res = await fetch(url, { headers: { Authorization: 'Bearer ' + ghToken, Accept: 'application/vnd.github+json' } });
-    if (!res.ok) throw new Error('GitHub API ' + res.status + ': ' + url.replace(/^https:\/\/api\.github\.com/, ''));
+    var res = await fetch(url, { headers: ghHeaders() });
+    if (!res.ok) {
+      var hint = ghErrorHint(res.status);
+      throw new Error('GitHub API ' + res.status + ': ' + url.replace(/^https:\/\/api\.github\.com/, '') + (hint ? ' -- ' + hint : ''));
+    }
     return res.json();
   }
 
@@ -283,7 +343,7 @@
   async function ghApiWrite(url, method, body) {
     var res = await fetch(url, {
       method: method,
-      headers: { Authorization: 'Bearer ' + ghToken, Accept: 'application/vnd.github+json', 'Content-Type': 'application/json' },
+      headers: ghHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
     });
     if (!res.ok) {
@@ -378,7 +438,7 @@
     if (tagMatch) { await ensureGraphBuilt(); return searchTagLocal(tagMatch[1]); }
     var query = encodeURIComponent(q + ' repo:' + owner + '/' + repo + (basePrefix ? ' path:' + basePrefix.replace(/\/$/, '') : ''));
     var res = await fetch('https://api.github.com/search/code?q=' + query + (limit ? '&per_page=' + limit : ''), {
-      headers: { Authorization: 'Bearer ' + ghToken, Accept: 'application/vnd.github.text-match+json' },
+      headers: ghHeaders({ Accept: 'application/vnd.github.text-match+json' }),
     });
     if (!res.ok) return [];
     var data = await res.json();
@@ -972,7 +1032,7 @@
       '<label>Pre-built vault-index.json path</label><input id="gh-index" autocomplete="off" placeholder="blank = auto-discover from the repo tree" />' +
       '<label>Content path prefix</label><input id="gh-prefix" autocomplete="off" placeholder="blank = repo root" />' +
       '</details>' +
-      '<p style="margin:6px 0 0;font-size:11px;">Read-only (repo:read) is enough to browse. Editing needs a token with Contents write access -- any push opens a pull request rather than committing directly.</p>' +
+      '<p style="margin:6px 0 0;font-size:11px;">A token is required for private repos (public ones work without one, at lower rate limits). Read-only "repo" scope is enough to browse; editing needs Contents write access too -- any push opens a pull request rather than committing directly. Large repos load fastest with a pre-built vault-index.json path below; without one, the graph is built by scanning every markdown file, which can take a while.</p>' +
       '<button class="primary" id="gh-connect">Connect</button>' +
       '</div>' +
       '<div class="panel" data-panel="local">' +
@@ -1063,7 +1123,7 @@
 })();
 </script>
 
-    <meta charset="UTF-8" />
+<meta charset="UTF-8" />
     <meta
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
