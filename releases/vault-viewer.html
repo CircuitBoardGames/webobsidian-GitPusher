@@ -238,6 +238,66 @@
     return '#' + toHex(f(0)) + toHex(f(8)) + toHex(f(4));
   }
 
+  // HSL (h in [0,360), s/l in [0,1]) -> hex. Same math as hashGroupColor but
+  // for an explicit hue, so community colors can be spread evenly around the
+  // wheel (maximally distinguishable) instead of hashed to arbitrary hues.
+  function hslHex(h, s, l) {
+    function k(n) { return (n + h / 30) % 12; }
+    var a = s * Math.min(l, 1 - l);
+    function f(n) { return l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1))); }
+    function toHex(x) { return Math.round(x * 255).toString(16).padStart(2, '0'); }
+    return '#' + toHex(f(0)) + toHex(f(8)) + toHex(f(4));
+  }
+
+  // Community detection via label propagation over the link graph, so a
+  // browse-all graph gets one color per cluster of connected notes (like the
+  // pre-built index vaults) instead of a single folder-wide color. Mutates
+  // `nodes`: every node in a cluster of >=2 gets a fixed-width `_group-cNNNN`
+  // tag (the app colors by matching that tag). Singletons/orphans stay
+  // uncolored. Returns the communityGroups list ({query, color, label}).
+  function detectCommunities(nodes, edges) {
+    if (!nodes.length || !edges.length) return [];
+    var adj = {};
+    nodes.forEach(function (n) { adj[n.id] = []; });
+    edges.forEach(function (e) {
+      if (adj[e.source] && adj[e.target]) { adj[e.source].push(e.target); adj[e.target].push(e.source); }
+    });
+    var label = {};
+    nodes.forEach(function (n) { label[n.id] = n.id; });
+    var order = nodes.map(function (n) { return n.id; });
+    // Deterministic label propagation: each node adopts the most common label
+    // among its neighbours; ties break to the lexicographically smaller label
+    // (stable, no RNG -- which the shim can't use anyway). Caps at 10 sweeps.
+    for (var iter = 0; iter < 10; iter++) {
+      var changed = false;
+      for (var oi = 0; oi < order.length; oi++) {
+        var id = order[oi];
+        var nb = adj[id];
+        if (!nb.length) continue;
+        var counts = {};
+        for (var k2 = 0; k2 < nb.length; k2++) { var lb = label[nb[k2]]; counts[lb] = (counts[lb] || 0) + 1; }
+        var best = label[id], bestC = 0;
+        for (var cand in counts) {
+          if (counts[cand] > bestC || (counts[cand] === bestC && cand < best)) { best = cand; bestC = counts[cand]; }
+        }
+        if (best !== label[id]) { label[id] = best; changed = true; }
+      }
+      if (!changed) break;
+    }
+    var members = {};
+    nodes.forEach(function (n) { (members[label[n.id]] = members[label[n.id]] || []).push(n); });
+    var clusters = Object.keys(members).filter(function (l) { return members[l].length >= 2; })
+      .sort(function (a, b) { return members[b].length - members[a].length; });
+    var groups = [];
+    clusters.forEach(function (l, i) {
+      var tag = '_group-c' + ('000' + i).slice(-4);
+      var color = hslHex((i * 360 / clusters.length) % 360, 0.62, 0.55);
+      groups.push({ query: tag, color: color, label: 'cluster ' + (i + 1) });
+      members[l].forEach(function (n) { n.tags = (n.tags || []).concat([tag]); });
+    });
+    return groups;
+  }
+
   // Runs `fn` over `items` with at most `limit` in flight at once -- plain
   // sequential fetching of hundreds of GitHub blobs (one round trip each) is
   // slow enough to look like the graph silently isn't building at all.
@@ -321,15 +381,16 @@
         (backlinks[resolved] = backlinks[resolved] || []).push(p);
       });
     });
-    // The app colors a node when its group query is a substring of the node's
-    // label / id / a tag (GraphView.colorOf -- a naive `includes`, NOT a query
-    // parser). So the query must be a literal path fragment like "graphify-out/"
-    // that appears in node ids (which are full repo paths) -- a "path:…" prefix
-    // would match nothing. Trailing slash disambiguates sibling top-folders
-    // (e.g. "graphify-out/" vs "graphify-viewers-out/").
-    var communityGroups = Object.keys(topFolders).sort().map(function (folder) {
-      return { query: folder + '/', color: hashGroupColor(folder), label: folder };
-    });
+    // Color by community ("groups of connected nodes"), NOT by top-level folder.
+    // A capped browse-all scan is usually dominated by a single folder (this
+    // repo's is ~99% graphify-out/obsidian, which is also flat), so folder
+    // coloring paints the whole graph one color. Instead run label propagation
+    // over the links to find densely-connected clusters, then tag every node in
+    // a multi-node cluster with a fixed-width `_group-cNNNN` sentinel -- the
+    // exact convention the pre-built index uses -- so the app's GraphView.colorOf
+    // (which matches a group's query as a substring of a node's tags) colors it.
+    // Fixed width means no id is a substring of another, so clusters stay distinct.
+    var communityGroups = detectCommunities(nodes, edges);
     var tags = Object.keys(tagCounts).sort().map(function (t) { return { tag: t, count: tagCounts[t] }; });
     return { nodes: nodes, edges: edges, backlinks: backlinks, tags: tags, communityGroups: communityGroups, scanned: toScan.length, total: mdPaths.length };
   }
@@ -1143,16 +1204,17 @@
     var existing = gv.querySelector('#' + GRAPH_BANNER_ID);
     if (!graphIsPartial) { if (existing) existing.remove(); return; }
     if (existing) return;
-    if (getComputedStyle(gv).position === 'static') gv.style.position = 'relative';
     var b = document.createElement('div');
     b.id = GRAPH_BANNER_ID;
-    b.textContent = 'Showing ' + graphScanInfo.shown + ' of ' + graphScanInfo.total +
-      ' notes — this mode graphs only the first ' + graphScanInfo.shown +
-      ' files scanned, so not every note appears. Load a pre-built vault index for the complete graph.';
-    b.style.cssText = 'position:absolute;top:0;left:0;right:0;z-index:6;margin:0;padding:7px 12px;' +
-      'font:11px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#f0d9a0;' +
-      'background:rgba(60,50,20,0.92);border-bottom:1px solid rgba(210,153,34,0.5);' +
-      'text-align:center;pointer-events:none;';
+    b.textContent = 'Partial graph — showing ' + graphScanInfo.shown + ' of ' + graphScanInfo.total +
+      ' notes (only the first ' + graphScanInfo.shown + ' scanned). Load a pre-built vault index for the complete graph.';
+    // A normal flow child of the flex-column .graph-view (NOT an absolute
+    // overlay): it takes its own height at the top and the flex:1 canvas wrap
+    // shrinks below it, so it never covers the Find-node search or the filters
+    // button (both absolutely positioned inside that wrap).
+    b.style.cssText = 'flex:0 0 auto;margin:0;padding:9px 14px;' +
+      'font:13px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#f2dca6;' +
+      'background:rgba(60,50,20,0.96);border-bottom:1px solid rgba(210,153,34,0.55);text-align:center;';
     gv.insertBefore(b, gv.firstChild);
   }
 
