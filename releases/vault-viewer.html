@@ -49,6 +49,16 @@
   var resolveDataReady;
   var dataReady = new Promise(function (resolve) { resolveDataReady = resolve; });
 
+  // Virtual trash: deletes with deleteMode 'trash' land here (content captured
+  // for restore) instead of vanishing. There is no server .trash folder; this
+  // is an in-memory store that survives until reload, mirroring what a real
+  // server-backed trash would list. Each entry: { path (id == original vault
+  // path), name, original, mtime, size, content }.
+  var trashItems = [];
+  // Current delete mode. Settings PUTs don't persist (no server), but we honor
+  // the choice for this session so the Vault-pane dropdown isn't a no-op.
+  var vaultDeleteMode = 'trash';
+
   // Full settings shape the app's Settings modal expects -- mirrors the
   // server's Zod schema (server/src/services/settings.ts). The modal accesses
   // nested fields (s.vault.path, s.git.*, s.ui.theme) unguarded on mount, so a
@@ -58,7 +68,7 @@
     return {
       version: 1,
       auth: { userPasswordHash: '', passwordHash: '', jwtSecret: '' },
-      vault: { path: '', allowedRoots: [], trash: '.trash', deleteMode: 'trash', attachmentDir: 'attachments' },
+      vault: { path: '', allowedRoots: [], trash: '.trash', deleteMode: vaultDeleteMode, attachmentDir: 'attachments' },
       git: {
         enabled: false, remote: '', branch: 'main', token: '',
         authorName: 'WebObsidian', authorEmail: 'webobsidian@localhost',
@@ -89,6 +99,8 @@
     cb(node);
     (node.children || []).forEach(function (c) { walkTree(c, cb); });
   }
+
+  function baseNameOf(path) { return String(path).split('/').pop() || String(path); }
 
   // Index-mode DATA (a pre-built vault-index.json) may carry a `diskPath`
   // distinct from a note's tree `path` -- e.g. graphify's vault is
@@ -973,6 +985,125 @@
     });
   }
 
+  // ---------- Client-side vault .zip export ----------
+  // The app's "Download vault (.zip)" is an <a href="/api/files/export" download>
+  // -- a real browser navigation the fetch shim can't intercept, and there's no
+  // server to build the archive anyway. Instead we intercept the click, gather
+  // every text note client-side, and assemble a STORE (uncompressed) zip in the
+  // browser. Store method avoids bundling a DEFLATE implementation; a valid zip
+  // still needs a CRC-32 per entry, computed below. Binary attachments (images,
+  // PDFs) are skipped -- fetchNoteContent returns UTF-8 text, which would corrupt
+  // them -- so this is a "notes" export, noted in the status toast.
+  var CRC_TABLE = null;
+  function crc32(bytes) {
+    if (!CRC_TABLE) {
+      CRC_TABLE = new Uint32Array(256);
+      for (var n = 0; n < 256; n++) {
+        var c = n;
+        for (var k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+        CRC_TABLE[n] = c >>> 0;
+      }
+    }
+    var crc = 0xffffffff;
+    for (var i = 0; i < bytes.length; i++) crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+    return (crc ^ 0xffffffff) >>> 0;
+  }
+  function u32(v) { return [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]; }
+  function u16(v) { return [v & 0xff, (v >>> 8) & 0xff]; }
+  function strBytes(s) { return Array.prototype.slice.call(new TextEncoder().encode(s)); }
+
+  var ZIP_TEXT_EXT = { md: 1, markdown: 1, txt: 1, text: 1, canvas: 1, json: 1, csv: 1, tsv: 1,
+    yaml: 1, yml: 1, html: 1, htm: 1, css: 1, js: 1, ts: 1, xml: 1, svg: 1, log: 1, ini: 1, toml: 1 };
+
+  async function buildVaultZip() {
+    var files = [];
+    walkTree(DATA.tree, function (n) {
+      if (n.type !== 'file') return;
+      var ext = (n.ext || (n.name.split('.').pop() || '')).toLowerCase();
+      if (ZIP_TEXT_EXT[ext]) files.push(n.path);
+    });
+    var entries = [];
+    for (var i = 0; i < files.length; i++) {
+      var p = files[i];
+      var content;
+      try { content = await fetchNoteContent(p); } catch (e) { content = ''; }
+      entries.push({ name: p, data: new TextEncoder().encode(content || '') });
+    }
+    // Assemble local file records + central directory (all STORE / no DEFLATE).
+    var parts = [], central = [], offset = 0;
+    entries.forEach(function (e) {
+      var nameBytes = strBytes(e.name);
+      var crc = crc32(e.data);
+      var size = e.data.length;
+      var local = [].concat(
+        u32(0x04034b50), u16(20), u16(0), u16(0), u16(0), u16(0),
+        u32(crc), u32(size), u32(size), u16(nameBytes.length), u16(0), nameBytes
+      );
+      var localBytes = new Uint8Array(local.length + size);
+      localBytes.set(local, 0); localBytes.set(e.data, local.length);
+      parts.push(localBytes);
+      central.push([].concat(
+        u32(0x02014b50), u16(20), u16(20), u16(0), u16(0), u16(0), u16(0),
+        u32(crc), u32(size), u32(size), u16(nameBytes.length), u16(0), u16(0),
+        u16(0), u16(0), u32(0), u32(offset), nameBytes
+      ));
+      offset += localBytes.length;
+    });
+    var centralFlat = [];
+    central.forEach(function (c) { centralFlat = centralFlat.concat(c); });
+    var centralBytes = new Uint8Array(centralFlat);
+    var end = new Uint8Array([].concat(
+      u32(0x06054b50), u16(0), u16(0), u16(entries.length), u16(entries.length),
+      u32(centralBytes.length), u32(offset), u16(0)
+    ));
+    var total = 0;
+    parts.forEach(function (p) { total += p.length; });
+    total += centralBytes.length + end.length;
+    var out = new Uint8Array(total), pos = 0;
+    parts.forEach(function (p) { out.set(p, pos); pos += p.length; });
+    out.set(centralBytes, pos); pos += centralBytes.length;
+    out.set(end, pos);
+    return { blob: new Blob([out], { type: 'application/zip' }), count: entries.length };
+  }
+
+  var zipBusy = false;
+  async function downloadVaultZip() {
+    if (zipBusy || !DATA) return;
+    zipBusy = true;
+    notifyApp('Building vault .zip…');
+    try {
+      var res = await buildVaultZip();
+      var url = URL.createObjectURL(res.blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = (mode === 'github' ? (repo || 'vault') : (dirHandle && dirHandle.name) || 'vault') + '.zip';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+      notifyApp('Exported ' + res.count + ' note' + (res.count === 1 ? '' : 's') + ' (.zip)');
+    } catch (e) {
+      notifyApp('Vault export failed: ' + (e && e.message || e));
+    } finally {
+      zipBusy = false;
+    }
+  }
+
+  // A small self-owned toast (the app's notify store isn't exposed globally).
+  // Bottom-center, auto-dismisses; used for export progress/results.
+  var vvToastEl = null, vvToastTimer = null;
+  function notifyApp(msg) {
+    if (!vvToastEl) {
+      vvToastEl = document.createElement('div');
+      vvToastEl.id = 'vv-toast';
+      document.body.appendChild(vvToastEl);
+    }
+    vvToastEl.textContent = msg;
+    vvToastEl.style.opacity = '1';
+    if (vvToastTimer) clearTimeout(vvToastTimer);
+    vvToastTimer = setTimeout(function () { if (vvToastEl) vvToastEl.style.opacity = '0'; }, 3200);
+  }
+
   // ---- fetch() route table ----
   var routes = [
     [/^\/auth\/status$/, function () { return json({ passwordSet: true, mustChangePassword: false }); }],
@@ -989,6 +1120,21 @@
           var isDir = false;
           var found = findNodeAndParent(DATA.tree, path);
           if (found) isDir = found.node.type === 'folder';
+          // deleteMode 'trash' (and single files only -- folders delete
+          // outright): capture the note's content into the virtual trash so it
+          // can be restored, then perform the same underlying delete as before.
+          if (vaultDeleteMode === 'trash' && found && !isDir) {
+            var content = await fetchNoteContent(path).catch(function () { return ''; });
+            var node = found.node;
+            trashItems = trashItems.filter(function (t) { return t.path !== path; });
+            trashItems.push({ path: path, name: baseNameOf(path), original: path,
+              mtime: Date.now(), size: (node && node.size) || (content ? content.length : 0), content: content });
+            removeTreeNode(path);
+            if (mode === 'github') markDeleted(path);
+            else await deleteLocalPath(path, false).catch(function () {});
+            refreshChangesUI();
+            return json({ ok: true, trashed: path });
+          }
           var removed = removeTreeNode(path);
           if (removed && mode === 'github') markDeleted(path);
           else if (removed && mode === 'local') await deleteLocalPath(path, isDir).catch(function () {});
@@ -1055,7 +1201,37 @@
         return json({ ok: ok });
       });
     }],
-    [/^\/api\/files\/trash$/, function () { return json({ items: [] }); }],
+    // Virtual trash restore: re-create the note from the captured content and
+    // drop it from the trash store. Placed before the /trash$/ and catch-all
+    // routes so it matches first.
+    [/^\/api\/files\/trash\/restore$/, function (url, init) {
+      return dataReady.then(async function () {
+        var body = JSON.parse((init && init.body) || '{}');
+        var idx = -1;
+        for (var i = 0; i < trashItems.length; i++) { if (trashItems[i].path === body.path) { idx = i; break; } }
+        if (idx === -1) return json({ ok: true, restored: body.path });
+        var it = trashItems.splice(idx, 1)[0];
+        insertFileNode(it.original, (it.content || '').length);
+        contentCache[it.original] = it.content || '';
+        if (mode === 'github') markWritten(it.original, it.content || '');
+        else await writeLocalFile(it.original, it.content || '').catch(function () {});
+        refreshChangesUI();
+        return json({ ok: true, restored: it.original });
+      });
+    }],
+    // Permanently drop one trash item (the underlying delete already happened;
+    // this just forgets the restorable copy).
+    [/^\/api\/files\/trash\/item$/, function (url) {
+      var path = getParam(url, 'path') || '';
+      trashItems = trashItems.filter(function (t) { return t.path !== path; });
+      return json({ ok: true });
+    }],
+    [/^\/api\/files\/trash$/, function (url, init) {
+      if (init && init.method === 'DELETE') { trashItems = []; return json({ ok: true }); }
+      return json({ items: trashItems.map(function (t) {
+        return { path: t.path, name: t.name, original: t.original, mtime: t.mtime, size: t.size };
+      }) });
+    }],
     [/^\/api\/files\//, function () { return json({ ok: true }); }],
 
     [/^\/api\/search\/matches$/, function () { return json({ matches: [] }); }],
@@ -1113,8 +1289,54 @@
     // on mount, Git reads s.git.*, Appearance reads s.ui.theme -- returning only a
     // partial object throws "Cannot read properties of undefined" and blanks the
     // whole modal. Mirror the server's full settings schema (services/settings.ts).
-    [/^\/api\/settings\//, function () { return json(defaultSettings()); }],
+    [/^\/api\/settings\//, function (url, init) {
+      // Settings don't persist (no server), but honor a deleteMode change for
+      // this session so the Vault-pane dropdown drives the real trash behavior.
+      if (init && init.method && init.method !== 'GET') {
+        try {
+          var patch = JSON.parse(init.body || '{}');
+          if (patch && patch.vault && patch.vault.deleteMode) vaultDeleteMode = patch.vault.deleteMode;
+        } catch (e) {}
+      }
+      return json(defaultSettings());
+    }],
 
+    // Version history (GitHub mode): list the commits that touched a note and
+    // fetch a note's content at a given commit. Local mode has no history --
+    // returns empty, and the "Open version history" menu entry is hidden there.
+    [/^\/api\/git\/log$/, function (url) {
+      var path = getParam(url, 'path') || '';
+      if (mode !== 'github') return json({ commits: [] });
+      return dataReady.then(function () {
+        var full = basePrefix + realPath(path);
+        var api = 'https://api.github.com/repos/' + owner + '/' + repo + '/commits?path=' +
+          encodeURIComponent(full) + '&sha=' + encodeURIComponent(branch) + '&per_page=30';
+        return ghApi(api).then(function (list) {
+          return json({ commits: (list || []).map(function (c) {
+            return {
+              hash: c.sha,
+              message: ((c.commit && c.commit.message) || '').split('\n')[0],
+              date: (c.commit && c.commit.author && c.commit.author.date) || '',
+              author: (c.commit && c.commit.author && c.commit.author.name) || 'unknown',
+            };
+          }) });
+        }, function (err) { return json({ commits: [], error: err.message }); });
+      });
+    }],
+    [/^\/api\/git\/show$/, function (url) {
+      var hash = getParam(url, 'hash') || '';
+      var path = getParam(url, 'path') || '';
+      if (mode !== 'github') return json({ content: '' });
+      return dataReady.then(function () {
+        var full = basePrefix + realPath(path);
+        var encPath = full.split('/').map(encodeURIComponent).join('/');
+        var api = 'https://api.github.com/repos/' + owner + '/' + repo + '/contents/' + encPath +
+          '?ref=' + encodeURIComponent(hash);
+        return ghApi(api).then(function (data) {
+          return json({ content: data && data.content ? b64ToUtf8(data.content) : '' });
+        }, function () { return json({ content: '(could not load this version)' }); });
+      });
+    }],
     [/^\/api\/git\//, function () { return json({}); }],
     [/^\/api\/keys\//, function () { return json({ keys: [] }); }],
     [/^\/api\/shares\//, function () { return json({ shares: [] }); }],
@@ -1359,8 +1581,85 @@
       '.tree-row[data-vv-node="1"] > .twisty:not(.leaf) svg{display:none!important;}' +
       '.tree-row[data-vv-node="1"] > .twisty:not(.leaf){position:relative;}' +
       '.tree-row[data-vv-node="1"] > .twisty:not(.leaf)::after{content:"";position:absolute;top:50%;left:50%;' +
-      'transform:translate(-50%,-50%);width:8px;height:8px;border-radius:50%;background:var(--vv-node-color,#9aa0aa);}';
+      'transform:translate(-50%,-50%);width:8px;height:8px;border-radius:50%;background:var(--vv-node-color,#9aa0aa);}' +
+      // Hide the original (dead) git-sync status span; the shim injects an
+      // honest #vv-status in its place.
+      '.status-bar > span.clickable[title="Git sync"]{display:none!important;}' +
+      '#vv-status{display:inline-flex;align-items:center;gap:5px;}' +
+      '#vv-status.vv-clickable{cursor:pointer;}' +
+      '#vv-status.vv-clickable:hover{color:var(--text-normal,#e7e9ee);}' +
+      // Server-only Settings sections / context items the shim marks unusable.
+      '[data-vv-hide="1"]{display:none!important;}' +
+      // Self-owned toast for vault export progress/results.
+      '#vv-toast{position:fixed;left:50%;bottom:42px;transform:translateX(-50%);z-index:99999;' +
+      'max-width:80vw;padding:9px 16px;border-radius:8px;background:rgba(20,20,24,0.94);color:#e7e9ee;' +
+      'border:1px solid rgba(255,255,255,0.14);box-shadow:0 8px 24px rgba(0,0,0,.4);' +
+      'font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;opacity:0;transition:opacity .2s;pointer-events:none;}';
     document.head.appendChild(st);
+  }
+
+  // ---------- Hide server-only UI the offline viewer can't back ----------
+  // These features need a running WebObsidian server (sharing, API keys,
+  // community plugins, password change, the git-sync pane). Rather than let them
+  // present fake success, hide their Settings nav sections + the two context-menu
+  // items that open server-only flows. The app is a compiled bundle we can't
+  // recompile, so we hide via a data attribute the shim's stylesheet keys off.
+  var HIDE_SETTINGS_LABELS = { 'GitHub Sync': 1, 'API Keys': 1, 'Sharing': 1, 'Community Plugins': 1, 'Account': 1 };
+  function applyUiHides() {
+    // Settings nav buttons.
+    var navBtns = document.querySelectorAll('.settings-nav button');
+    for (var i = 0; i < navBtns.length; i++) {
+      var b = navBtns[i];
+      var hide = HIDE_SETTINGS_LABELS[(b.textContent || '').trim()] ? '1' : null;
+      if (hide) { if (b.getAttribute('data-vv-hide') !== '1') b.setAttribute('data-vv-hide', '1'); }
+      else if (b.hasAttribute('data-vv-hide')) b.removeAttribute('data-vv-hide');
+    }
+    // Context-menu items: Share… and Open in new window everywhere; Open version
+    // history only in local mode (no git history to show there).
+    var items = document.querySelectorAll('.context-menu .context-item');
+    for (var j = 0; j < items.length; j++) {
+      var it = items[j];
+      var lbl = it.querySelector('.ctx-label');
+      var text = ((lbl ? lbl.textContent : it.textContent) || '').trim();
+      var drop = text === 'Share…' || text === 'Share...' || text === 'Open in new window' ||
+        (mode !== 'github' && text === 'Open version history');
+      if (drop) { if (it.getAttribute('data-vv-hide') !== '1') it.setAttribute('data-vv-hide', '1'); }
+      else if (it.hasAttribute('data-vv-hide')) it.removeAttribute('data-vv-hide');
+    }
+  }
+
+  // ---------- Honest status-bar entry ----------
+  // The compiled app's git-sync span always reads "No vault sync" (its
+  // /api/git/status is stubbed) and clicking it fires a dead sync. We hide it
+  // (CSS above) and inject our own span reflecting the real connection: local
+  // saves-to-disk, or GitHub with a live pending-change count that opens the
+  // Changes panel on click.
+  function updateStatusBar() {
+    var bar = document.querySelector('.status-bar');
+    if (!bar || !mode) return;
+    var el = bar.querySelector('#vv-status');
+    if (!el) {
+      el = document.createElement('span');
+      el.id = 'vv-status';
+      el.addEventListener('click', function () {
+        if (mode !== 'github' || !changesPanelEl) return;
+        changesPanelEl.style.display = 'block';
+        renderChangesPanel();
+      });
+      bar.appendChild(el);
+    }
+    var label, clickable = false, title = '';
+    if (mode === 'local') {
+      label = 'Local folder — saved to disk';
+      title = 'Edits in local-folder mode write straight to disk';
+    } else {
+      var n = Object.keys(pendingChanges).length;
+      if (n > 0) { label = n + ' change' + (n === 1 ? '' : 's') + ' — Push to open PR'; clickable = true; title = 'Open the pending-changes panel'; }
+      else { label = 'GitHub: ' + (owner ? owner + '/' + repo : repo); title = 'Connected repository'; }
+    }
+    if (el.textContent !== label) el.textContent = label;
+    if (el.title !== title) el.title = title;
+    if (clickable) el.classList.add('vv-clickable'); else el.classList.remove('vv-clickable');
   }
 
   // The app re-renders constantly (hover, tree expand, etc.). Coalesce those
@@ -1375,6 +1674,8 @@
       updateGraphBanner();
       updateGraphLoadingOverlay();
       applyTreeNodeBullets();
+      applyUiHides();
+      updateStatusBar();
     };
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run); else setTimeout(run, 16);
   }
@@ -1383,6 +1684,19 @@
   function startShimObserver() {
     injectShimStyles();
     if (document.body) shimObserver.observe(document.body, { childList: true, subtree: true });
+    // Intercept the "Download vault (.zip)" anchors (Settings + Changes panel):
+    // they navigate to /api/files/export, which the fetch shim can't catch and
+    // no server answers. Build the archive client-side instead. Capture phase so
+    // we win before the browser follows the href.
+    document.addEventListener('click', function (e) {
+      var a = e.target && e.target.closest ? e.target.closest('a[download],a[href]') : null;
+      if (!a) return;
+      var href = a.getAttribute('href') || '';
+      if (!/\/api\/files\/export(?:$|\?)/.test(href)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      downloadVaultZip();
+    }, true);
   }
 
   // ---------- Connect screen ----------
@@ -1497,7 +1811,7 @@
       '</div>' +
       '<p style="margin:8px 0 0;font-size:11px;">A token is required for private repos (public ones work without one, at lower rate limits). Read-only "repo" scope is enough to browse; editing needs Contents write access too -- any push opens a pull request rather than committing directly. By default, after connecting you pick which vault to open (or browse the whole repo); tick Advanced only to point straight at a specific pre-built vault-index.json.</p>' +
       '<div class="remember-row"><input type="checkbox" id="gh-remember" /><label for="gh-remember">Remember me on this device</label></div>' +
-      '<p class="remember-note">Keeps these details -- your token included -- in this browser (localStorage, never sent anywhere) so you skip re-entering them next time. Leave off on shared or public computers. Sign out (Settings &rarr; Account) to clear it.</p>' +
+      '<p class="remember-note">Keeps these details -- your token included -- in this browser (localStorage, never sent anywhere) so you skip re-entering them next time. Leave off on shared or public computers. Log out (Settings &rarr; About) to clear it.</p>' +
       '<button class="primary" id="gh-connect">Connect</button>' +
       '</div>' +
       '<div class="panel" data-panel="local">' +
@@ -1662,7 +1976,6 @@
   if (document.body) boot();
   else document.addEventListener('DOMContentLoaded', boot);
 })();
-
 </script>
 <meta charset="UTF-8" />
     <meta
