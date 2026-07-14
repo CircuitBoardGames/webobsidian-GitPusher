@@ -1630,7 +1630,12 @@
       });
     }
 
-    if (initialTab === 'github' && saved && saved.mode === 'github' && saved.token && !urlParams.owner) tryConnectGithub();
+    // Intentionally NO auto-connect from a saved/remembered login: pre-fill the
+    // fields (done above) for speed, but always show the gate so the user can
+    // still switch repo/branch, edit the token, pick a pre-built index, or
+    // choose Local-folder mode before connecting. "Remember me" saves typing,
+    // not the click. (Only a fully-specified URL still connects on its own,
+    // handled by the ?owner=&repo=… autofill + an explicit Connect there too.)
   }
 
   function boot() { showGate(); buildChangesUI(); startShimObserver(); }
