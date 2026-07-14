@@ -18,6 +18,7 @@
 // React app/UI is untouched, only its network layer is faked.
 (function () {
   var CONFIG_KEY = 'vault-viewer-config';
+  var rememberLogin = false; // when true, the connect config (incl. token) is persisted to localStorage across browser sessions
 
   // ---- connection state ----
   var mode = null; // 'github' | 'local'
@@ -704,7 +705,7 @@
     contentCache = {};
     pendingChanges = {};
     diskPathByPath = null;
-    sessionStorage.setItem(CONFIG_KEY, JSON.stringify({ mode: 'github', owner: o, repo: r, branch: b, token: token, indexPath: indexPath || '', prefix: basePrefix }));
+    persistConfig({ mode: 'github', owner: o, repo: r, branch: b, token: token, indexPath: indexPath || '', prefix: basePrefix });
     resolveDataReady();
     refreshChangesUI();
   }
@@ -977,7 +978,7 @@
     [/^\/auth\/status$/, function () { return json({ passwordSet: true, mustChangePassword: false }); }],
     [/^\/auth\/me$/, function () { return json({ authenticated: true, mustChangePassword: false }); }],
     [/^\/auth\/login$/, function () { return json({ ok: true, mustChangePassword: false }); }],
-    [/^\/auth\/logout$/, function () { return json({ ok: true }); }],
+    [/^\/auth\/logout$/, function () { forgetPersistentConfig(); return json({ ok: true }); }],
     [/^\/auth\/change-password$/, function () { return json({ ok: true }); }],
     [/^\/auth\/setup$/, function () { return json({ ok: true }); }],
 
@@ -1385,8 +1386,34 @@
   }
 
   // ---------- Connect screen ----------
+  // Session storage always holds the last connection (so a reload within the
+  // same tab doesn't re-prompt). If "remember me" is on, the SAME config -- token
+  // included -- is ALSO written to localStorage so it survives closing the
+  // browser. Deliberately localStorage, not a cookie: a cookie would be sent to
+  // whatever host serves this file on every request (a token-leak vector),
+  // whereas localStorage is origin-scoped and never leaves the machine.
+  function persistConfig(cfg) {
+    var s = JSON.stringify(cfg);
+    try { sessionStorage.setItem(CONFIG_KEY, s); } catch (e) {}
+    try {
+      if (rememberLogin) localStorage.setItem(CONFIG_KEY, s);
+      else localStorage.removeItem(CONFIG_KEY);
+    } catch (e) {}
+  }
+  function persistentConfigExists() {
+    try { return !!localStorage.getItem(CONFIG_KEY); } catch (e) { return false; }
+  }
+  function forgetPersistentConfig() {
+    try { localStorage.removeItem(CONFIG_KEY); } catch (e) {}
+    try { sessionStorage.removeItem(CONFIG_KEY); } catch (e) {}
+  }
   function savedConfig() {
-    try { return JSON.parse(sessionStorage.getItem(CONFIG_KEY) || 'null'); } catch (e) { return null; }
+    try {
+      var s = null;
+      try { s = localStorage.getItem(CONFIG_KEY); } catch (e) {}
+      if (!s) { try { s = sessionStorage.getItem(CONFIG_KEY); } catch (e2) {} }
+      return JSON.parse(s || 'null');
+    } catch (e) { return null; }
   }
 
   // Non-secret connect-screen fields autofillable via URL query args (e.g.
@@ -1443,6 +1470,10 @@
       '#gh-gate button.primary:disabled{opacity:0.5;cursor:default;}' +
       '#gh-gate .error{color:#e5484d;font-size:12px;margin-top:10px;min-height:16px;}' +
       '#gh-gate .local-note{font-size:11px;color:#9a9a9a;margin-top:8px;}' +
+      '#gh-gate .remember-row{display:flex;align-items:center;gap:8px;margin:14px 0 0;}' +
+      '#gh-gate .remember-row input{width:auto;margin:0;flex:0 0 auto;cursor:pointer;}' +
+      '#gh-gate .remember-row label{margin:0;font-size:12px;color:#e7e9ee;cursor:pointer;}' +
+      '#gh-gate .remember-note{font-size:11px;color:#9a9a9a;margin:4px 0 0;}' +
       '</style>' +
       '<div class="card">' +
       '<h2>Open a vault</h2>' +
@@ -1461,6 +1492,8 @@
       '<label>Content path prefix</label><input id="gh-prefix" autocomplete="off" placeholder="blank = repo root" />' +
       '</details>' +
       '<p style="margin:6px 0 0;font-size:11px;">A token is required for private repos (public ones work without one, at lower rate limits). Read-only "repo" scope is enough to browse; editing needs Contents write access too -- any push opens a pull request rather than committing directly. Large repos load fastest with a pre-built vault-index.json path below; without one, the graph is built by scanning every markdown file, which can take a while.</p>' +
+      '<div class="remember-row"><input type="checkbox" id="gh-remember" /><label for="gh-remember">Remember me on this device</label></div>' +
+      '<p class="remember-note">Keeps these details -- your token included -- in this browser (localStorage, never sent anywhere) so you skip re-entering them next time. Leave off on shared or public computers. Sign out (Settings &rarr; Account) to clear it.</p>' +
       '<button class="primary" id="gh-connect">Connect</button>' +
       '</div>' +
       '<div class="panel" data-panel="local">' +
@@ -1497,6 +1530,10 @@
       gate.querySelector('#gh-prefix').value = saved.prefix || '';
     }
     if (!gate.querySelector('#gh-branch').value) gate.querySelector('#gh-branch').value = 'main';
+    // Pre-check "remember me" if a persistent login already exists (that's how
+    // the fields above got pre-filled with a token across browser sessions).
+    var rememberBox = gate.querySelector('#gh-remember');
+    if (rememberBox) { rememberBox.checked = persistentConfigExists(); rememberLogin = rememberBox.checked; }
 
     var btn = gate.querySelector('#gh-connect');
     var errorEl = gate.querySelector('#gh-error');
@@ -1508,6 +1545,7 @@
       var token = gate.querySelector('#gh-token').value.trim();
       var indexPath = gate.querySelector('#gh-index').value.trim();
       var prefix = gate.querySelector('#gh-prefix').value.trim();
+      rememberLogin = !!(rememberBox && rememberBox.checked); // decides sessionStorage-only vs also-localStorage
       if (!o || !r) { errorEl.textContent = 'Owner and repo are required.'; return; }
       errorEl.textContent = '';
       btn.disabled = true;
