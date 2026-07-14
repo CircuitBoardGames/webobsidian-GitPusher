@@ -34,6 +34,8 @@
   var graphIsPartial = false; // true when the graph shows only the first MAX_GRAPH_SCAN of a larger repo
   var graphScanInfo = { shown: 0, total: 0 };
   var reuseTreeResp = null; // github: a tree fetched during index-detection, reused by connectGithub to avoid a second identical request
+  var lastUiState = null; // the app's own last-saved workspace (from its PUT /api/uistate/), so we can echo it back with groups without clobbering activePath/tabs
+  var appWebSocket = null; // the app's (stubbed) WebSocket instance, used to push a live uistate update after a lazy graph build
 
   // The app fires its initial /api/files/, /api/tags, etc. calls as soon as
   // it mounts, before the user has had a chance to connect a source. Rather
@@ -432,6 +434,7 @@
     graphIsPartial = g.scanned < g.total;
     graphScanInfo = { shown: g.nodes.length, total: g.total };
     updateGraphBanner();
+    pushUiStateGroups(); // hand the app the community colors now that they exist
     console.log('[vault-viewer] graph built: ' + g.nodes.length + ' notes, ' + g.edges.length + ' links' +
       (g.scanned < g.total ? ' (links/tags scanned for the first ' + g.scanned + ' of ' + g.total + ' notes -- load a pre-built vault-index.json for the complete graph).' : '.'));
   }
@@ -1068,13 +1071,30 @@
     [/^\/api\/reindex$/, function () { return json({ ok: true }); }],
 
     [/^\/api\/uistate\//, function (url, init) {
-      // Pre-populate the graph view's "Groups" with one color-coded entry
-      // per community/folder -- the same mechanism real Obsidian users
-      // configure by hand, just seeded automatically.
-      if (init && init.method && init.method !== 'GET') return json({ ok: true });
-      return dataReady.then(ensureGraphBuilt).then(function () {
-        if (!DATA.communityGroups || !DATA.communityGroups.length) return json({});
-        return json({ graphSettings: { groups: DATA.communityGroups.map(function (g) { return { query: g.query, color: g.color }; }) } });
+      // The app PUTs its whole persisted workspace here on every change. Keep
+      // the latest so we can echo it back (below) and, after a lazy graph
+      // build, re-send it with community groups added -- without inventing an
+      // activePath/tabs that would reset the user's navigation.
+      if (init && init.method && init.method !== 'GET') {
+        try { lastUiState = JSON.parse(init.body || 'null') || lastUiState; } catch (e) {}
+        return json({ ok: true });
+      }
+      // GET (the app's one-shot loadUiState at startup): await connect, but do
+      // NOT block on the graph build. Blocking on a slow browse-all scan delays
+      // this response, and the app's applyPersisted (which resets activePath to
+      // null) then runs AFTER the user has clicked into the graph, closing it
+      // ("first click shows no file open, second click works"). Community
+      // groups that already exist (index mode, built at connect) are included
+      // now; browse-all's are pushed later via pushUiStateGroups() once its
+      // lazy build finishes.
+      return dataReady.then(function () {
+        var base = lastUiState ? Object.assign({}, lastUiState) : {};
+        if (graphBuilt && DATA && DATA.communityGroups && DATA.communityGroups.length) {
+          base.graphSettings = Object.assign({}, base.graphSettings, {
+            groups: DATA.communityGroups.map(function (g) { return { query: g.query, color: g.color }; }),
+          });
+        }
+        return json(base);
       });
     }],
     [/^\/api\/settings\/browse/, function () { return json({ dir: '', parent: '', roots: [], folders: [] }); }],
@@ -1122,10 +1142,33 @@
     return json({});
   };
 
-  function FakeWebSocket() { this.readyState = 3; }
+  // The app opens a WebSocket for live workspace/fs updates. There's no server
+  // here, but we keep the instance so we can deliver a real 'uistate' message
+  // through its onmessage after a lazy graph build (to apply community colors).
+  function FakeWebSocket() { this.readyState = 1; appWebSocket = this; }
   FakeWebSocket.prototype.close = function () {};
   FakeWebSocket.prototype.send = function () {};
   window.WebSocket = FakeWebSocket;
+
+  // After a lazy (browse-all) graph build finishes, hand the app its community
+  // groups the same way a second browser tab would -- a 'uistate' websocket
+  // message. We merge the groups into the app's OWN last-saved workspace
+  // (lastUiState) so applyRemoteState restores its real activePath/tabs rather
+  // than resetting them. Only fires when there are groups to add.
+  function pushUiStateGroups() {
+    if (!appWebSocket || typeof appWebSocket.onmessage !== 'function') return;
+    if (!DATA || !DATA.communityGroups || !DATA.communityGroups.length) return;
+    var groups = DATA.communityGroups.map(function (g) { return { query: g.query, color: g.color }; });
+    // Prefer the app's own last-saved state; fall back to the graph being open
+    // (this push is triggered from the graph build, which the graph view kicks
+    // off) so we never blank out activePath/tabs when nothing's been saved yet.
+    var base = lastUiState ? Object.assign({}, lastUiState)
+      : { activePath: 'graph://view', tabs: [{ path: 'graph://view', title: 'Graph view' }] };
+    base.graphSettings = Object.assign({}, base.graphSettings, { groups: groups });
+    try {
+      appWebSocket.onmessage({ data: JSON.stringify({ type: 'uistate', state: base, originId: 'vault-viewer-server' }) });
+    } catch (e) { /* app not ready for a live update; colors just wait for next trigger */ }
+  }
 
   // window.confirm() is synchronous and blocking -- there's no way to swap
   // in a nicer-looking dialog without converting every call site to await an
