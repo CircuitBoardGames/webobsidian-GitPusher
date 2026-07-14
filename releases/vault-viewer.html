@@ -55,9 +55,33 @@
   // server-backed trash would list. Each entry: { path (id == original vault
   // path), name, original, mtime, size, content }.
   var trashItems = [];
-  // Current delete mode. Settings PUTs don't persist (no server), but we honor
-  // the choice for this session so the Vault-pane dropdown isn't a no-op.
-  var vaultDeleteMode = 'trash';
+
+  // Persisted app settings. There's no server to store settings.json, so the
+  // shim keeps the user's choices (theme, delete mode, …) in localStorage and
+  // serves them back through /api/settings/. This is what makes the Appearance
+  // theme actually stick across reloads.
+  var SETTINGS_KEY = 'vault-viewer-settings';
+  var persistedSettings = (function () {
+    try { return JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}') || {}; } catch (e) { return {}; }
+  })();
+  function savePersistedSettings() {
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(persistedSettings)); } catch (e) {}
+  }
+  // Shallow two-level merge (settings are one level of nested groups deep).
+  function mergePersistedSettings(patch) {
+    if (!patch || typeof patch !== 'object') return;
+    Object.keys(patch).forEach(function (group) {
+      var v = patch[group];
+      if (v && typeof v === 'object' && !Array.isArray(v)) {
+        persistedSettings[group] = Object.assign({}, persistedSettings[group], v);
+      } else {
+        persistedSettings[group] = v;
+      }
+    });
+  }
+  // Current delete mode, seeded from the persisted settings so the Vault-pane
+  // dropdown's choice survives reloads too.
+  var vaultDeleteMode = (persistedSettings.vault && persistedSettings.vault.deleteMode) || 'trash';
 
   // Full settings shape the app's Settings modal expects -- mirrors the
   // server's Zod schema (server/src/services/settings.ts). The modal accesses
@@ -65,7 +89,7 @@
   // partial object crashes it to a blank page. Values are inert here (this
   // viewer has no server), but the shape must be complete.
   function defaultSettings() {
-    return {
+    var base = {
       version: 1,
       auth: { userPasswordHash: '', passwordHash: '', jwtSecret: '' },
       vault: { path: '', allowedRoots: [], trash: '.trash', deleteMode: vaultDeleteMode, attachmentDir: 'attachments' },
@@ -80,6 +104,19 @@
       ui: { theme: 'obsidian-dark', defaultView: 'live' },
       plugins: { enabled: [], installed: [] },
     };
+    // Overlay persisted user choices (theme especially, so it survives reloads).
+    if (persistedSettings.ui && persistedSettings.ui.theme) base.ui.theme = persistedSettings.ui.theme;
+    if (persistedSettings.vault && persistedSettings.vault.deleteMode) base.vault.deleteMode = persistedSettings.vault.deleteMode;
+    return base;
+  }
+
+  // Reflect a theme choice onto the app's root element live (best-effort: the
+  // reload after a settings PUT is the source of truth, but this avoids a flash
+  // of the old theme in the meantime). The app renders <div className="theme-*">.
+  function applyTheme(t) {
+    var cls = t === 'obsidian-light' ? 'theme-light' : 'theme-dark';
+    var root = document.querySelector('.theme-dark, .theme-light');
+    if (root) root.className = cls;
   }
 
   function json(body, status) {
@@ -717,6 +754,11 @@
     contentCache = {};
     pendingChanges = {};
     diskPathByPath = null;
+    // Index mode already ships graph/communityGroups, so compute the file-tree
+    // bullet colors now (the lazy browse-all path does this after its own build).
+    // Without this, index-loaded vaults showed default paperclip icons on every
+    // file instead of community-colored bullets.
+    if (graphBuilt) computeNodeColors();
     persistConfig({ mode: 'github', owner: o, repo: r, branch: b, token: token, indexPath: indexPath || '', prefix: basePrefix });
     resolveDataReady();
     refreshChangesUI();
@@ -821,9 +863,16 @@
   }
 
   var CHANGES_CSS =
-    '#vv-changes-badge{position:fixed;right:16px;bottom:16px;z-index:99998;padding:8px 14px;border-radius:20px;' +
-    'border:1px solid #3a3a3a;background:#2a2a2a;color:#e7e9ee;font:12px -apple-system,sans-serif;cursor:pointer;}' +
-    '#vv-changes-badge:hover{background:#333;}' +
+    // The one changes/push control. Styled as an unmistakable button (accent
+    // border, shadow, pointer, hover lift); goes solid-accent + subtle pulse when
+    // edits are waiting so it's obvious there's something to push.
+    '#vv-changes-badge{position:fixed;right:16px;bottom:16px;z-index:99998;display:inline-flex;align-items:center;gap:6px;' +
+    'padding:9px 16px;border-radius:22px;border:1px solid #4a4a4a;background:#2a2a2a;color:#e7e9ee;' +
+    'font:600 12.5px -apple-system,sans-serif;cursor:pointer;box-shadow:0 3px 12px rgba(0,0,0,.35);transition:transform .1s,background .15s,box-shadow .15s;}' +
+    '#vv-changes-badge:hover{background:#333;transform:translateY(-1px);box-shadow:0 5px 16px rgba(0,0,0,.45);}' +
+    '#vv-changes-badge:active{transform:translateY(0);}' +
+    '#vv-changes-badge.vv-has-changes{background:#6ea8fe;color:#0b0b0b;border-color:#6ea8fe;box-shadow:0 3px 16px rgba(110,168,254,.5);}' +
+    '#vv-changes-badge.vv-has-changes:hover{background:#82b5ff;}' +
     '#vv-changes-panel{position:fixed;right:16px;bottom:56px;z-index:99998;width:320px;max-height:60vh;' +
     'display:flex;flex-direction:column;background:#2a2a2a;border:1px solid #3a3a3a;border-radius:10px;padding:12px;' +
     'color:#e7e9ee;font:12px -apple-system,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.4);}' +
@@ -919,7 +968,17 @@
     changesBadgeEl.style.display = show ? '' : 'none';
     if (!show) return;
     var paths = Object.keys(pendingChanges).sort();
-    changesBadgeEl.textContent = paths.length ? ('Changes (' + paths.length + ')') : 'Changes';
+    // Single, obvious changes/push control. Label states its function and count;
+    // styling (see CSS) makes clickability clear and highlights when edits await.
+    if (paths.length) {
+      changesBadgeEl.textContent = '⬆ Push ' + paths.length + ' change' + (paths.length === 1 ? '' : 's') + '…';
+      changesBadgeEl.title = 'Review your ' + paths.length + ' pending edit' + (paths.length === 1 ? '' : 's') + ' and push them as a pull request';
+      changesBadgeEl.classList.add('vv-has-changes');
+    } else {
+      changesBadgeEl.textContent = '✓ No changes to push';
+      changesBadgeEl.title = 'No pending edits. Edits you make will collect here to push as a pull request.';
+      changesBadgeEl.classList.remove('vv-has-changes');
+    }
     var list = changesPanelEl.querySelector('.vv-changes-list');
     var pushBtn = changesPanelEl.querySelector('.vv-push-btn');
     var msgInput = changesPanelEl.querySelector('.vv-commit-msg');
@@ -1290,12 +1349,15 @@
     // partial object throws "Cannot read properties of undefined" and blanks the
     // whole modal. Mirror the server's full settings schema (services/settings.ts).
     [/^\/api\/settings\//, function (url, init) {
-      // Settings don't persist (no server), but honor a deleteMode change for
-      // this session so the Vault-pane dropdown drives the real trash behavior.
+      // Persist settings to localStorage (there's no server settings.json) so
+      // theme / delete-mode choices survive reloads. Apply the theme live too.
       if (init && init.method && init.method !== 'GET') {
         try {
           var patch = JSON.parse(init.body || '{}');
-          if (patch && patch.vault && patch.vault.deleteMode) vaultDeleteMode = patch.vault.deleteMode;
+          mergePersistedSettings(patch);
+          savePersistedSettings();
+          if (patch.vault && patch.vault.deleteMode) vaultDeleteMode = patch.vault.deleteMode;
+          if (patch.ui && patch.ui.theme) applyTheme(patch.ui.theme);
         } catch (e) {}
       }
       return json(defaultSettings());
@@ -1586,10 +1648,18 @@
       // honest #vv-status in its place.
       '.status-bar > span.clickable[title="Git sync"]{display:none!important;}' +
       '#vv-status{display:inline-flex;align-items:center;gap:5px;}' +
-      '#vv-status.vv-clickable{cursor:pointer;}' +
-      '#vv-status.vv-clickable:hover{color:var(--text-normal,#e7e9ee);}' +
       // Server-only Settings sections / context items the shim marks unusable.
       '[data-vv-hide="1"]{display:none!important;}' +
+      // Settings headings can render as near-black on the dark modal (the app's
+      // theme vars aren't always in scope for the modal subtree) -- force them
+      // to the theme's normal text color so they stay legible in both themes.
+      '.settings-modal h2,.settings-content h2,.settings-modal h3{color:var(--text-normal,#e7e9ee)!important;}' +
+      '.settings-modal label,.settings-content .name{color:var(--text-normal,#dcdde1)!important;}' +
+      '.settings-content .desc{color:var(--text-muted,#9aa0aa)!important;}' +
+      // The injected "Log out" Settings tab: matches the nav buttons but reads as
+      // a distinct, slightly-danger action separated from the section list.
+      '#vv-logout-tab{margin-top:auto;color:#e5776f!important;}' +
+      '#vv-logout-tab:hover{background:rgba(229,72,77,.12)!important;color:#ff8880!important;}' +
       // Self-owned toast for vault export progress/results.
       '#vv-toast{position:fixed;left:50%;bottom:42px;transform:translateX(-50%);z-index:99999;' +
       'max-width:80vw;padding:9px 16px;border-radius:8px;background:rgba(20,20,24,0.94);color:#e7e9ee;' +
@@ -1610,9 +1680,22 @@
     var navBtns = document.querySelectorAll('.settings-nav button');
     for (var i = 0; i < navBtns.length; i++) {
       var b = navBtns[i];
+      if (b.id === 'vv-logout-tab') continue; // our own injected tab
       var hide = HIDE_SETTINGS_LABELS[(b.textContent || '').trim()] ? '1' : null;
       if (hide) { if (b.getAttribute('data-vv-hide') !== '1') b.setAttribute('data-vv-hide', '1'); }
       else if (b.hasAttribute('data-vv-hide')) b.removeAttribute('data-vv-hide');
+    }
+    // Give logout its own Settings tab (the app buries it inside the About pane;
+    // the Account pane, which we hide, was the natural home). Append a nav button
+    // that clears the saved login and returns to the connect gate.
+    var nav = document.querySelector('.settings-nav');
+    if (nav && !nav.querySelector('#vv-logout-tab')) {
+      var lo = document.createElement('button');
+      lo.id = 'vv-logout-tab';
+      lo.textContent = 'Log out';
+      lo.title = 'Disconnect this vault and return to the connect screen';
+      lo.addEventListener('click', function () { forgetPersistentConfig(); location.reload(); });
+      nav.appendChild(lo);
     }
     // Context-menu items: Share… and Open in new window everywhere; Open version
     // history only in local mode (no git history to show there).
@@ -1628,12 +1711,13 @@
     }
   }
 
-  // ---------- Honest status-bar entry ----------
+  // ---------- Honest status-bar entry (connection state only) ----------
   // The compiled app's git-sync span always reads "No vault sync" (its
   // /api/git/status is stubbed) and clicking it fires a dead sync. We hide it
-  // (CSS above) and inject our own span reflecting the real connection: local
-  // saves-to-disk, or GitHub with a live pending-change count that opens the
-  // Changes panel on click.
+  // (CSS above) and inject our own span showing just the connection: local
+  // saves-to-disk, or the connected GitHub repo. The pending-changes/push
+  // action lives in ONE place -- the floating Changes button (#vv-changes-badge)
+  // -- so the status bar is purely informational and not a second push control.
   function updateStatusBar() {
     var bar = document.querySelector('.status-bar');
     if (!bar || !mode) return;
@@ -1641,25 +1725,18 @@
     if (!el) {
       el = document.createElement('span');
       el.id = 'vv-status';
-      el.addEventListener('click', function () {
-        if (mode !== 'github' || !changesPanelEl) return;
-        changesPanelEl.style.display = 'block';
-        renderChangesPanel();
-      });
       bar.appendChild(el);
     }
-    var label, clickable = false, title = '';
+    var label, title;
     if (mode === 'local') {
       label = 'Local folder — saved to disk';
       title = 'Edits in local-folder mode write straight to disk';
     } else {
-      var n = Object.keys(pendingChanges).length;
-      if (n > 0) { label = n + ' change' + (n === 1 ? '' : 's') + ' — Push to open PR'; clickable = true; title = 'Open the pending-changes panel'; }
-      else { label = 'GitHub: ' + (owner ? owner + '/' + repo : repo); title = 'Connected repository'; }
+      label = 'GitHub: ' + (owner ? owner + '/' + repo : repo);
+      title = 'Connected repository (edits stage as changes to push)';
     }
     if (el.textContent !== label) el.textContent = label;
     if (el.title !== title) el.title = title;
-    if (clickable) el.classList.add('vv-clickable'); else el.classList.remove('vv-clickable');
   }
 
   // The app re-renders constantly (hover, tree expand, etc.). Coalesce those
@@ -1972,7 +2049,30 @@
     // handled by the ?owner=&repo=… autofill + an explicit Connect there too.)
   }
 
-  function boot() { showGate(); buildChangesUI(); startShimObserver(); }
+  // A same-tab reload (sessionStorage present) auto-reconnects to the exact same
+  // GitHub vault instead of dumping the user back at the gate -- this is what
+  // makes the Appearance theme change (which does a location.reload()) seamless,
+  // and makes an ordinary browser refresh keep your place. It deliberately reads
+  // sessionStorage ONLY, not the localStorage "remember me" copy: a fresh browser
+  // session still shows the gate (pre-filled) so you can switch repo/vault, per
+  // the remember-me decision. Log out (its own Settings tab) clears sessionStorage
+  // to get back to the gate. Local-folder mode can't auto-reconnect (browsers
+  // don't persist folder access), so it falls through to the gate.
+  function sessionConfig() {
+    try { return JSON.parse(sessionStorage.getItem(CONFIG_KEY) || 'null'); } catch (e) { return null; }
+  }
+  async function boot() {
+    buildChangesUI();
+    startShimObserver();
+    var sc = sessionConfig();
+    if (sc && sc.mode === 'github' && sc.owner && sc.repo) {
+      try {
+        await connectGithub(sc.owner, sc.repo, sc.branch || 'main', sc.token || '', sc.indexPath || '', sc.prefix || '');
+        return;
+      } catch (e) { /* fall through to the gate on any failure */ }
+    }
+    showGate();
+  }
   if (document.body) boot();
   else document.addEventListener('DOMContentLoaded', boot);
 })();
