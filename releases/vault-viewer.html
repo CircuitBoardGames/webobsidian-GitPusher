@@ -1464,8 +1464,6 @@
       '#gh-gate .tab.selected{border-color:#6ea8fe;background:rgba(110,168,254,0.1);}' +
       '#gh-gate .panel{display:none;}' +
       '#gh-gate .panel.active{display:block;}' +
-      '#gh-gate details{margin-top:10px;}' +
-      '#gh-gate summary{font-size:11px;color:#9a9a9a;cursor:pointer;}' +
       '#gh-gate button.primary{margin-top:16px;width:100%;padding:9px;border:none;border-radius:8px;background:#6ea8fe;color:#0b0b0b;font-size:13px;font-weight:600;cursor:pointer;}' +
       '#gh-gate button.primary:disabled{opacity:0.5;cursor:default;}' +
       '#gh-gate .error{color:#e5484d;font-size:12px;margin-top:10px;min-height:16px;}' +
@@ -1474,6 +1472,11 @@
       '#gh-gate .remember-row input{width:auto;margin:0;flex:0 0 auto;cursor:pointer;}' +
       '#gh-gate .remember-row label{margin:0;font-size:12px;color:#e7e9ee;cursor:pointer;}' +
       '#gh-gate .remember-note{font-size:11px;color:#9a9a9a;margin:4px 0 0;}' +
+      '#gh-gate .adv-row{display:flex;align-items:center;gap:8px;margin:12px 0 0;}' +
+      '#gh-gate .adv-row input{width:auto;margin:0;flex:0 0 auto;cursor:pointer;}' +
+      '#gh-gate .adv-row label{margin:0;font-size:12px;color:#e7e9ee;cursor:pointer;}' +
+      '#gh-gate .adv-fields{display:none;}' +
+      '#gh-gate .adv-fields.open{display:block;}' +
       '</style>' +
       '<div class="card">' +
       '<h2>Open a vault</h2>' +
@@ -1487,11 +1490,12 @@
       '<label>Repo</label><input id="gh-repo" autocomplete="off" placeholder="e.g. my-notes" />' +
       '<label>Branch</label><input id="gh-branch" autocomplete="off" placeholder="main" />' +
       '<label>Personal access token</label><input id="gh-token" type="password" autocomplete="off" placeholder="ghp_&hellip;" />' +
-      '<details><summary>Advanced (optional)</summary>' +
-      '<label>Pre-built vault-index.json path</label><input id="gh-index" autocomplete="off" placeholder="blank = auto-discover from the repo tree" />' +
+      '<div class="adv-row"><input type="checkbox" id="gh-advanced" /><label for="gh-advanced">Advanced options</label></div>' +
+      '<div class="adv-fields" id="gh-advanced-fields">' +
+      '<label>Pre-built vault-index.json path</label><input id="gh-index" autocomplete="off" placeholder="blank = pick a vault after connecting" />' +
       '<label>Content path prefix</label><input id="gh-prefix" autocomplete="off" placeholder="blank = repo root" />' +
-      '</details>' +
-      '<p style="margin:6px 0 0;font-size:11px;">A token is required for private repos (public ones work without one, at lower rate limits). Read-only "repo" scope is enough to browse; editing needs Contents write access too -- any push opens a pull request rather than committing directly. Large repos load fastest with a pre-built vault-index.json path below; without one, the graph is built by scanning every markdown file, which can take a while.</p>' +
+      '</div>' +
+      '<p style="margin:8px 0 0;font-size:11px;">A token is required for private repos (public ones work without one, at lower rate limits). Read-only "repo" scope is enough to browse; editing needs Contents write access too -- any push opens a pull request rather than committing directly. By default, after connecting you pick which vault to open (or browse the whole repo); tick Advanced only to point straight at a specific pre-built vault-index.json.</p>' +
       '<div class="remember-row"><input type="checkbox" id="gh-remember" /><label for="gh-remember">Remember me on this device</label></div>' +
       '<p class="remember-note">Keeps these details -- your token included -- in this browser (localStorage, never sent anywhere) so you skip re-entering them next time. Leave off on shared or public computers. Sign out (Settings &rarr; Account) to clear it.</p>' +
       '<button class="primary" id="gh-connect">Connect</button>' +
@@ -1534,6 +1538,18 @@
     // the fields above got pre-filled with a token across browser sessions).
     var rememberBox = gate.querySelector('#gh-remember');
     if (rememberBox) { rememberBox.checked = persistentConfigExists(); rememberLogin = rememberBox.checked; }
+    // Advanced options (index/prefix) live behind a checkbox. Default OFF ->
+    // the connect goes to the pick-a-vault second screen. Auto-open it only when
+    // a specific index/prefix is already present (from the URL or a saved login)
+    // so the user can see (and keep or clear) the value that would be used.
+    var advBox = gate.querySelector('#gh-advanced');
+    var advFields = gate.querySelector('#gh-advanced-fields');
+    function syncAdvanced() { if (advFields) advFields.classList.toggle('open', !!(advBox && advBox.checked)); }
+    if (advBox) {
+      advBox.checked = !!(gate.querySelector('#gh-index').value || gate.querySelector('#gh-prefix').value);
+      syncAdvanced();
+      advBox.addEventListener('change', syncAdvanced);
+    }
 
     var btn = gate.querySelector('#gh-connect');
     var errorEl = gate.querySelector('#gh-error');
@@ -1543,8 +1559,12 @@
       var r = gate.querySelector('#gh-repo').value.trim();
       var b = gate.querySelector('#gh-branch').value.trim() || 'main';
       var token = gate.querySelector('#gh-token').value.trim();
-      var indexPath = gate.querySelector('#gh-index').value.trim();
-      var prefix = gate.querySelector('#gh-prefix').value.trim();
+      // Only honor index/prefix when Advanced is ticked; otherwise treat them as
+      // empty so the connect falls through to the pick-a-vault second screen,
+      // even if the hidden fields still hold a previously-saved value.
+      var advOn = !!(advBox && advBox.checked);
+      var indexPath = advOn ? gate.querySelector('#gh-index').value.trim() : '';
+      var prefix = advOn ? gate.querySelector('#gh-prefix').value.trim() : '';
       rememberLogin = !!(rememberBox && rememberBox.checked); // decides sessionStorage-only vs also-localStorage
       if (!o || !r) { errorEl.textContent = 'Owner and repo are required.'; return; }
       errorEl.textContent = '';
