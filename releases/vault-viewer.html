@@ -1,7 +1,8 @@
 <!doctype html>
 <html lang="en">
   <head>
-<script>// Live-vault shim for the standalone WebObsidian viewer build.
+<script>
+// Live-vault shim for the standalone WebObsidian viewer build.
 // Two data-source modes, chosen on a connect screen -- nothing is
 // pre-filled with any particular identity, repo, or account:
 //  - GitHub repo: live-fetches from any repo you connect to (owner/repo/
@@ -30,6 +31,7 @@
   var contentCache = {}; // path -> content, filled lazily as notes are opened
   var pendingChanges = {}; // github mode only: path -> {type:'created'|'modified'|'deleted', content?}
   var graphBuilt = false; // whether DATA.graph/backlinks/tags/communityGroups are populated yet
+  var reuseTreeResp = null; // github: a tree fetched during index-detection, reused by connectGithub to avoid a second identical request
 
   // The app fires its initial /api/files/, /api/tags, etc. calls as soon as
   // it mounts, before the user has had a chance to connect a source. Rather
@@ -38,6 +40,29 @@
   // exactly like a slow network request.
   var resolveDataReady;
   var dataReady = new Promise(function (resolve) { resolveDataReady = resolve; });
+
+  // Full settings shape the app's Settings modal expects -- mirrors the
+  // server's Zod schema (server/src/services/settings.ts). The modal accesses
+  // nested fields (s.vault.path, s.git.*, s.ui.theme) unguarded on mount, so a
+  // partial object crashes it to a blank page. Values are inert here (this
+  // viewer has no server), but the shape must be complete.
+  function defaultSettings() {
+    return {
+      version: 1,
+      auth: { userPasswordHash: '', passwordHash: '', jwtSecret: '' },
+      vault: { path: '', allowedRoots: [], trash: '.trash', deleteMode: 'trash', attachmentDir: 'attachments' },
+      git: {
+        enabled: false, remote: '', branch: 'main', token: '',
+        authorName: 'WebObsidian', authorEmail: 'webobsidian@localhost',
+        autoSync: false, autoCommitOnSave: false, intervalSec: 300,
+        lfsPatterns: ['*.png', '*.jpg', '*.jpeg', '*.gif', '*.pdf', '*.mp4', '*.mov', '*.zip'],
+      },
+      search: { fuzzy: 0.2, prefix: true, indexFrontmatter: true },
+      api: { keys: [], rateLimitPerMin: 120 },
+      ui: { theme: 'obsidian-dark', defaultView: 'live' },
+      plugins: { enabled: [], installed: [] },
+    };
+  }
 
   function json(body, status) {
     return Promise.resolve(new Response(JSON.stringify(body), {
@@ -450,9 +475,26 @@
     });
   }
 
+  // A repo may ship one or more pre-built vault-index.json files (this repo
+  // does: graphify-out/obsidian/, the viewers graph, etc). Auto-discover mode
+  // otherwise builds the graph by fetching every markdown blob one at a time,
+  // which on a large repo is slow enough to look like the graph never loads.
+  // Detecting the index(es) up front lets the connect gate offer an instant,
+  // full-graph load instead. Returns paths shallowest-first (fewest segments).
+  async function detectIndexPaths(o, r, b, token) {
+    owner = o; repo = r; branch = b; ghToken = token;
+    reuseTreeResp = await ghApi('https://api.github.com/repos/' + o + '/' + r + '/git/trees/' + encodeURIComponent(b) + '?recursive=1');
+    return reuseTreeResp.tree
+      .filter(function (e) { return e.type === 'blob' && /(^|\/)vault-index\.json$/.test(e.path); })
+      .map(function (e) { return e.path; })
+      .sort(function (x, y) { return x.split('/').length - y.split('/').length || x.length - y.length; });
+  }
+
   async function connectGithub(o, r, b, token, indexPath, prefix) {
     owner = o; repo = r; branch = b; ghToken = token;
-    var treeResp = await ghApi('https://api.github.com/repos/' + o + '/' + r + '/git/trees/' + encodeURIComponent(b) + '?recursive=1');
+    var treeResp;
+    if (reuseTreeResp) { treeResp = reuseTreeResp; reuseTreeResp = null; }
+    else treeResp = await ghApi('https://api.github.com/repos/' + o + '/' + r + '/git/trees/' + encodeURIComponent(b) + '?recursive=1');
     ghTreeByPath = new Map(treeResp.tree.map(function (e) { return [e.path, e]; }));
     if (indexPath) {
       var entry = ghTreeByPath.get(indexPath);
@@ -856,7 +898,11 @@
       });
     }],
     [/^\/api\/settings\/browse/, function () { return json({ dir: '', parent: '', roots: [], folders: [] }); }],
-    [/^\/api\/settings\//, function () { return json({ ui: { theme: 'obsidian-dark' } }); }],
+    // The Settings modal's default (Vault) pane reads s.vault.path / s.vault.deleteMode
+    // on mount, Git reads s.git.*, Appearance reads s.ui.theme -- returning only a
+    // partial object throws "Cannot read properties of undefined" and blanks the
+    // whole modal. Mirror the server's full settings schema (services/settings.ts).
+    [/^\/api\/settings\//, function () { return json(defaultSettings()); }],
 
     [/^\/api\/git\//, function () { return json({}); }],
     [/^\/api\/keys\//, function () { return json({ keys: [] }); }],
@@ -1085,6 +1131,12 @@
       btn.disabled = true;
       btn.textContent = 'Connecting…';
       try {
+        // Auto-discover mode: if the repo ships pre-built index(es), offer them
+        // rather than silently scanning every markdown blob to build the graph.
+        if (!indexPath) {
+          var found = await detectIndexPaths(o, r, b, token);
+          if (found.length) { showIndexChoice(found, o, r, b, token, prefix); return; }
+        }
         await connectGithub(o, r, b, token, indexPath, prefix);
         gate.remove();
       } catch (err) {
@@ -1092,6 +1144,50 @@
         btn.disabled = false;
         btn.textContent = 'Connect';
       }
+    }
+
+    // Replace the connect form with a chooser once we know the repo has one or
+    // more pre-built vault-index.json files. Loading one gives an instant, full
+    // graph/backlinks/community-color experience; "browse all files" keeps the
+    // whole-repo tree and builds the graph lazily by scanning markdown.
+    function showIndexChoice(paths, o, r, b, token, prefix) {
+      var panel = gate.querySelector('.panel[data-panel="github"]');
+      if (panel) panel.style.display = 'none';
+      var tabsEl = gate.querySelector('.tabs');
+      if (tabsEl) tabsEl.style.display = 'none';
+      var wrap = document.createElement('div');
+      wrap.className = 'index-choice';
+      wrap.innerHTML = '<p style="margin:4px 0 10px;font-size:13px;color:#e7e9ee;">This repo has a pre-built vault index. Load one for an instant, full graph and backlinks &mdash; or browse all files and build the graph by scanning markdown (slower on large repos).</p>';
+      function connectWith(idx, pfx, clickedBtn) {
+        wrap.querySelectorAll('button').forEach(function (x) { x.disabled = true; });
+        if (clickedBtn) clickedBtn.textContent = 'Loading…';
+        connectGithub(o, r, b, token, idx, pfx).then(function () {
+          gate.remove();
+        }, function (err) {
+          errorEl.textContent = err.message;
+          wrap.querySelectorAll('button').forEach(function (x) { x.disabled = false; });
+          if (clickedBtn) clickedBtn.textContent = clickedBtn.getAttribute('data-label');
+        });
+      }
+      paths.forEach(function (p) {
+        var ib = document.createElement('button');
+        ib.className = 'primary';
+        ib.style.marginTop = '6px';
+        ib.textContent = 'Load ' + p;
+        ib.setAttribute('data-label', 'Load ' + p);
+        ib.addEventListener('click', function () { connectWith(p, '', ib); });
+        wrap.appendChild(ib);
+      });
+      var browse = document.createElement('button');
+      browse.className = 'primary';
+      browse.style.marginTop = '10px';
+      browse.style.background = '#3a3a3a';
+      browse.style.color = '#e7e9ee';
+      browse.textContent = 'Browse all files instead';
+      browse.setAttribute('data-label', 'Browse all files instead');
+      browse.addEventListener('click', function () { connectWith('', prefix, browse); });
+      wrap.appendChild(browse);
+      gate.querySelector('.card').appendChild(wrap);
     }
 
     btn.addEventListener('click', tryConnectGithub);
@@ -1121,8 +1217,8 @@
   if (document.body) boot();
   else document.addEventListener('DOMContentLoaded', boot);
 })();
-</script>
 
+</script>
 <meta charset="UTF-8" />
     <meta
       name="viewport"
