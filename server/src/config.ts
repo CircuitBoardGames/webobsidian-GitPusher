@@ -56,7 +56,8 @@ function resolveTrustProxy(): boolean | number | string {
 
 export const config: RuntimeConfig = {
   port: Number(process.env.PORT ?? 8787),
-  host: process.env.HOST ?? '0.0.0.0',
+  // Loopback unless told otherwise (#13). The Docker image sets HOST=0.0.0.0 and compose publishes on 127.0.0.1.
+  host: process.env.HOST ?? '127.0.0.1',
   dataDir: path.resolve(process.env.DATA_DIR ?? './data'),
   defaultVaultPath: path.resolve(process.env.VAULT_PATH ?? './sample-vault'),
   allowedRoots: resolveRoots(),

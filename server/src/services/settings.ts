@@ -21,11 +21,13 @@ const SettingsSchema = z.object({
   version: z.number().default(1),
   auth: z
     .object({
-      // Mật khẩu người dùng đã đổi. Rỗng = đang dùng mật khẩu mặc định (123456).
+      // Mật khẩu đăng nhập (hash). Rỗng = chưa có: lần khởi động đầu sinh ngẫu nhiên (#13).
       userPasswordHash: z.string().default(''),
       // Mật khẩu override để khôi phục khi quên pass (sửa tay vào file). Rỗng = không có.
       passwordHash: z.string().default(''),
       jwtSecret: z.string().default(''),
+      // userPasswordHash is the password the first start generated (#13): the owner must still change it.
+      generatedPassword: z.boolean().default(false),
     })
     .default({}),
   vault: z
@@ -150,7 +152,7 @@ export async function loadSettings(): Promise<Settings> {
     }
     // Migration: trước đây `passwordHash` là mật khẩu đăng nhập. Mô hình mới coi
     // `passwordHash` là mật khẩu override và `userPasswordHash` là pass đăng nhập
-    // (rỗng = mặc định 123456). Để file cũ không bị backdoor bằng 123456, chuyển
+    // (rỗng = chưa có). Để file cũ không bị backdoor, chuyển
     // pass cũ sang `userPasswordHash` rồi xoá field override.
     if (parsed.auth.passwordHash && !parsed.auth.userPasswordHash) {
       parsed.auth.userPasswordHash = parsed.auth.passwordHash;
@@ -261,8 +263,8 @@ export function redactSettings(s: Settings) {
   return {
     ...s,
     auth: {
-      // hasCustomPassword=false nghĩa là đang dùng mật khẩu mặc định (123456).
-      hasCustomPassword: Boolean(s.auth.userPasswordHash),
+      // hasCustomPassword=false: still on the generated first-run password (or none, WEBOBSIDIAN_PASSWORD only).
+      hasCustomPassword: Boolean(s.auth.userPasswordHash) && !s.auth.generatedPassword,
       hasOverridePassword: Boolean(s.auth.passwordHash),
     },
     git: { ...s.git, token: s.git.token ? '••••••••' : '' },

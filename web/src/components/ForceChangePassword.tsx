@@ -4,15 +4,15 @@ import { useStore } from '../lib/store';
 import Icon from './Icon';
 
 const MIN_LEN = 6;
-const DEFAULT_PASSWORD = '123456';
 
 /**
- * Blocking screen shown right after login when the account is still on the
- * default password (server reports `mustChangePassword`). The vault can't be
- * used until a custom password is set — there is no dismiss.
+ * Blocking screen shown right after login while the account is still on the
+ * generated first-run password (server reports `mustChangePassword`). The vault
+ * can't be used until a password of the owner's own is set — there is no dismiss.
  */
 export default function ForceChangePassword() {
   const setMustChangePassword = useStore((s) => s.setMustChangePassword);
+  const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
   const [err, setErr] = useState('');
@@ -25,8 +25,8 @@ export default function ForceChangePassword() {
       setErr(`Password must be at least ${MIN_LEN} characters`);
       return;
     }
-    if (next === DEFAULT_PASSWORD) {
-      setErr('Choose a password different from the default');
+    if (next === current) {
+      setErr('Choose a password different from the current one');
       return;
     }
     if (next !== confirm) {
@@ -35,8 +35,7 @@ export default function ForceChangePassword() {
     }
     setBusy(true);
     try {
-      // Current password is the default; the server verifies it.
-      await api.changePassword(DEFAULT_PASSWORD, next);
+      await api.changePassword(current, next);
       setMustChangePassword(false);
     } catch (e: any) {
       setErr(e.message ?? 'Failed to change password');
@@ -53,15 +52,24 @@ export default function ForceChangePassword() {
         </div>
         <h1>Set a new password</h1>
         <p>
-          You are signed in with the default password (<code>123456</code>). Choose a
-          new password to secure your vault before continuing.
+          You are signed in with the password generated on first start (in the server log
+          and <code>initial-password.txt</code> in the data directory). Choose your own
+          password to secure your vault before continuing.
         </p>
         <div className="err">{err}</div>
         <input
           className="text-input"
           type="password"
-          placeholder="New password"
+          placeholder="Current password"
           autoFocus
+          autoComplete="current-password"
+          value={current}
+          onChange={(e) => setCurrent(e.target.value)}
+        />
+        <input
+          className="text-input"
+          type="password"
+          placeholder="New password"
           autoComplete="new-password"
           value={next}
           onChange={(e) => setNext(e.target.value)}

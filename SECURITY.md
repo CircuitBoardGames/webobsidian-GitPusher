@@ -23,7 +23,10 @@ and coordinate disclosure once a patch is available.
 WebObsidian is **self-hosted and single-user**. Operators are responsible for deploying it
 safely. Key points:
 
-- **Change the default password (`123456`)** immediately after first login.
+- **There is no default password.** The first start generates a random one (log, and
+  `initial-password.txt` in the data directory, 0600). The API serves nothing but the password
+  change until you replace it. The web UI listens on `127.0.0.1` unless you set `HOST` /
+  `HTTP_BIND`.
 - Master password is scrypt-hashed; the JWT secret is auto-generated.
 - API keys are hashed at rest and scoped (`read` / `write` / `search`) with per-key rate
   limiting.

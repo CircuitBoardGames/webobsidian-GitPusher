@@ -7,7 +7,7 @@ import path from 'node:path';
 
 // webobsidian-GitPusher#13/#14 over HTTP: a session from the default password, held
 // by the real authRouter, a real requireAuth router (settings) and the real /ws
-// upgrade. The tests run in order: log in on 123456, probe, change the password,
+// upgrade. The tests run in order: log in on the generated first-run password, probe, change the password,
 // then check that the session from before the change is dead (review H1).
 const dir = mkdtempSync(path.join(tmpdir(), 'wo-authroutes-'));
 process.env.DATA_DIR = path.join(dir, 'data');
@@ -21,6 +21,7 @@ const { settingsRouter } = await import('../src/routes/settings.js');
 const { setupWebsocket } = await import('../src/ws.js');
 const { serve, sessionCookie, wsUpgrade } = await import('./helpers/http.js');
 const { WebSocket } = await import('ws');
+const first = (await (await import('../src/services/auth.js')).ensureInitialPassword())!;
 
 const srv = await serve(
   [
@@ -43,7 +44,7 @@ let defaultSession = '';
 let renewed = '';
 
 test('the default password logs in, and says it must be changed', async () => {
-  const res = await post('/auth/login', { password: '123456' });
+  const res = await post('/auth/login', { password: first });
   assert.equal(res.status, 200);
   assert.equal(((await res.json()) as { mustChangePassword: boolean }).mustChangePassword, true);
   defaultSession = sessionCookie(res) ?? '';
@@ -67,7 +68,7 @@ test('/auth/me answers the default-password session', async () => {
 });
 
 test('/auth/change-password accepts the default-password session and hands back a new one', async () => {
-  const res = await post('/auth/change-password', { currentPassword: '123456', newPassword: 'a-real-password' }, defaultSession);
+  const res = await post('/auth/change-password', { currentPassword: first, newPassword: 'a-real-password' }, defaultSession);
   assert.equal(res.status, 200);
   renewed = sessionCookie(res) ?? '';
   assert.ok(renewed);

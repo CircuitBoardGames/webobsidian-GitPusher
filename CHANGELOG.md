@@ -13,6 +13,16 @@ changes. The format is loosely based on [Keep a Changelog](https://keepachangelo
 - File tree **Copy / Cut / Paste** for files and folders (session-local clipboard;
   `POST /api/files/copy` for recursive copy). *(PRD 0.9)*
 
+### Security
+- **No more default password `123456`** (#13). The first start generates a random password,
+  prints it once in the log and keeps it in `DATA_DIR/initial-password.txt` (0600) until it is
+  changed, and the API serves nothing but the password change until then. **An install still on
+  `123456` gets a generated password at its next restart**: read it from the log. Setting
+  `WEBOBSIDIAN_PASSWORD` generates nothing, as before.
+- **Listens on localhost by default** (#13). `HOST` now defaults to `127.0.0.1`, and
+  docker-compose publishes on `${HTTP_BIND:-127.0.0.1}`. Set `HTTP_BIND=0.0.0.0` to expose it
+  on every interface.
+
 ### Changed
 - ⋯ **More options** menu rebuilt for parity with Obsidian Desktop: backlinks-in-document,
   open linked view, open in new window, add file property, in-note Find, export to PDF,

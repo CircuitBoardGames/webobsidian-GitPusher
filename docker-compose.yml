@@ -6,10 +6,12 @@ services:
     restart: unless-stopped
     ports:
       # ${HTTP_PORT:-8787} on the host → 8787 in the container.
-      # Set HTTP_BIND=127.0.0.1 in .env to expose only to localhost (reverse proxy).
-      - "${HTTP_BIND:-0.0.0.0}:${HTTP_PORT:-8787}:8787"
+      # Localhost only by default (#13): put a TLS reverse proxy in front, or set
+      # HTTP_BIND=0.0.0.0 in .env to expose it on every interface yourself.
+      - "${HTTP_BIND:-127.0.0.1}:${HTTP_PORT:-8787}:8787"
     environment:
-      # Set an initial password (otherwise set it on first-run in the UI)
+      # Optional recovery/login password. Empty: the first start generates one and prints it
+      # in `docker compose logs` (also /data/initial-password.txt) until you change it.
       WEBOBSIDIAN_PASSWORD: ${WEBOBSIDIAN_PASSWORD:-}
       # File-watch mode: auto (native + polling fallback) | polling. See .env.example.
       WEBOBSIDIAN_WATCH: ${WEBOBSIDIAN_WATCH:-auto}

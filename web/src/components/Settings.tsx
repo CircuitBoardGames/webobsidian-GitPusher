@@ -433,12 +433,12 @@ function AccountSettings({ s, reload }: { s: any; reload: () => void }) {
         Mật khẩu đăng nhập vào WebObsidian.
         {usingDefault && (
           <>
-            {' '}Bạn đang dùng <b>mật khẩu mặc định <code>123456</code></b> — hãy đổi mật khẩu để
-            bảo mật vault.
+            {' '}Bạn đang dùng <b>mật khẩu sinh ở lần khởi động đầu</b> (trong log của server và
+            file <code>initial-password.txt</code>) — hãy đổi mật khẩu để bảo mật vault.
           </>
         )}
       </p>
-      <Row name="Mật khẩu hiện tại" desc={usingDefault ? 'Mặc định là 123456' : undefined}>
+      <Row name="Mật khẩu hiện tại" desc={usingDefault ? 'Mật khẩu sinh ở lần khởi động đầu' : undefined}>
         <input className="text-input" type="password" style={{ width: 240 }} value={current}
           onChange={(e) => setCurrent(e.target.value)} autoComplete="current-password" />
       </Row>

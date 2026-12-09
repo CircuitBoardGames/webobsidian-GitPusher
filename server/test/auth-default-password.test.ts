@@ -4,8 +4,9 @@ import { mkdtempSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
-// webobsidian-GitPusher#13/#14: a session minted from the default password must not
-// reach the API; the forced change used to live only in the React client.
+// webobsidian-GitPusher#13/#14: a session minted from the generated first-run password must
+// not reach the API until the owner sets their own; the forced change used to live only in the
+// React client, and the first password used to be a known 123456.
 const dir = mkdtempSync(path.join(tmpdir(), 'wo-auth-'));
 process.env.DATA_DIR = path.join(dir, 'data');
 process.env.VAULT_PATH = path.join(dir, 'vault');
@@ -16,6 +17,7 @@ mkdirSync(process.env.VAULT_PATH, { recursive: true });
 // Imported after the env is set: config.ts reads it at load.
 const auth = await import('../src/services/auth.js');
 const mw = await import('../src/middleware/auth.js');
+const first = (await auth.ensureInitialPassword())!;
 
 type Outcome = { next: boolean; status?: number; body?: any };
 
@@ -38,7 +40,7 @@ function run(handler: any, token: string): Promise<Outcome> {
 }
 
 test('a session on the default password is refused by requireAuth', async () => {
-  assert.equal(await auth.checkPassword(auth.DEFAULT_PASSWORD), true);
+  assert.equal(await auth.checkPassword(first), true);
   const token = await auth.issueToken();
   const out = await run(mw.requireAuth, token);
   assert.equal(out.next, false, 'the default password must not open the API');
@@ -53,11 +55,11 @@ test('a session on the default password can still reach the password change', as
 });
 
 test('a session minted on the default password is refused after the change', async () => {
-  // Whoever logged in with 123456 before the owner changed it must not keep a
+  // Whoever logged in with the first-run password before the owner changed it must not keep a
   // 30-day session past the change (review H1).
   const token = await auth.issueToken();
   await auth.setUserPassword('a-real-password');
-  assert.equal(await auth.checkPassword(auth.DEFAULT_PASSWORD), false);
+  assert.equal(await auth.checkPassword(first), false);
   const out = await run(mw.requireAuth, token);
   assert.equal(out.next, false);
   assert.equal(out.status, 401);
@@ -85,7 +87,7 @@ test('a forged token is refused__control', async () => {
 
 test('the loser of two racing password changes gets no session that outlives the winner', async () => {
   // Review r2 M1: change-password signed the caller's new cookie from whatever password was
-  // current when it signed, so a 123456 holder racing the owner's change kept a working
+  // current when it signed, so a first-password holder racing the owner's change kept a working
   // 30-day session under the owner's password. The cookie must name the password its own
   // call wrote: here the owner's change lands between the loser's write and its signing.
   await auth.setUserPassword('race-start-password');

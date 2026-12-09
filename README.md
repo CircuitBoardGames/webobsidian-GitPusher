@@ -120,10 +120,15 @@ The desktop app bundles the whole server, picks your vault folder on first launc
 Open on macOS). Build it yourself with `npm run desktop:dist`; see
 [`desktop/README.md`](desktop/README.md) for details.
 
-> 🔑 **Default password is `123456`.** Log in right away, then change it in
-> **Settings → Account**. To seed a different password on first run, set
-> `WEBOBSIDIAN_PASSWORD` in `.env`. Forgot it? Set `WEBOBSIDIAN_PASSWORD` (plaintext) or
-> `auth.passwordHash` (scrypt) as a recovery override.
+> 🔑 **There is no default password.** The first start generates one and prints it once:
+> `docker compose logs webobsidian | grep 'generated login password'`. It is also in
+> `initial-password.txt` in the data directory (mode 0600) until you change it in
+> **Settings → Account**, which you must do before the vault opens. To choose the password
+> yourself instead, set `WEBOBSIDIAN_PASSWORD` in `.env`. Forgot it? Set
+> `WEBOBSIDIAN_PASSWORD` (plaintext) or `auth.passwordHash` (scrypt) as a recovery override.
+>
+> 🔒 **Localhost only by default.** Compose publishes on `127.0.0.1`. Put a TLS reverse proxy
+> in front, or set `HTTP_BIND=0.0.0.0` to expose it on every interface.
 
 ### Point it at your own vault
 
@@ -131,7 +136,7 @@ Open on macOS). Build it yourself with `npm run desktop:dist`; see
 # .env
 VAULT_HOST_PATH=/abs/path/to/your/ObsidianVault   # must exist; bind-mounted to /vault
 WEBOBSIDIAN_PASSWORD=use-a-strong-password
-HTTP_BIND=0.0.0.0                                  # 127.0.0.1 to expose only to localhost
+HTTP_BIND=127.0.0.1                                # the default; 0.0.0.0 exposes it on every interface
 HTTP_PORT=8787
 ```
 
