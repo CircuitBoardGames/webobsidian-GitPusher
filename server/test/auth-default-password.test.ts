@@ -82,3 +82,16 @@ test('a forged token is refused__control', async () => {
   assert.equal(out.next, false);
   assert.equal(out.status, 401);
 });
+
+test('the loser of two racing password changes gets no session that outlives the winner', async () => {
+  // Review r2 M1: change-password signed the caller's new cookie from whatever password was
+  // current when it signed, so a 123456 holder racing the owner's change kept a working
+  // 30-day session under the owner's password. The cookie must name the password its own
+  // call wrote: here the owner's change lands between the loser's write and its signing.
+  await auth.setUserPassword('race-start-password');
+  const loserWrote = await auth.changePassword('race-start-password', 'loser-password');
+  await auth.setUserPassword('owner-final-password');
+  const token = await auth.issueToken(loserWrote);
+  assert.equal((await run(mw.requireAuth, token)).status, 401);
+  assert.equal((await run(mw.requireSession, token)).next, false);
+});

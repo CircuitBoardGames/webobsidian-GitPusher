@@ -112,15 +112,16 @@ authRouter.post(
       res.status(400).json({ error: `Password must be at least ${MIN_PASSWORD_LEN} characters` });
       return;
     }
+    let snap;
     try {
-      await changePassword(currentPassword, newPassword);
+      snap = await changePassword(currentPassword, newPassword);
     } catch {
       res.status(401).json({ error: 'Current password is incorrect' });
       return;
     }
     // The change ended every session issued before it, the caller's included:
     // hand the caller a new one so the client carries on without logging in again.
-    res.cookie(COOKIE_NAME, await issueToken(), cookieOpts(req)).json({ ok: true });
+    res.cookie(COOKIE_NAME, await issueToken(snap), cookieOpts(req)).json({ ok: true });
   }),
 );
 

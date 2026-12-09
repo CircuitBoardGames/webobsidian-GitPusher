@@ -53,15 +53,16 @@ export async function hasCustomPassword(): Promise<boolean> {
  * Lưu mật khẩu người dùng mới (ghi đè pass mặc định/pass cũ). Mọi phiên cấp trước
  * đó hết hiệu lực (xem passwordVersion) và WebSocket đang mở của chúng bị đóng.
  */
-export async function setUserPassword(password: string): Promise<void> {
+export async function setUserPassword(password: string): Promise<Settings> {
   if (password.length < MIN_PASSWORD_LEN) {
     throw new Error(`Password must be at least ${MIN_PASSWORD_LEN} characters`);
   }
   const hash = await hashPassword(password);
-  await updateSettings((d) => {
+  const out = await updateSettings((d) => {
     d.auth.userPasswordHash = hash;
   });
   await closeStaleSessions();
+  return out;
 }
 
 /**
@@ -88,9 +89,9 @@ export async function checkPassword(password: string): Promise<boolean> {
 }
 
 /** Đổi mật khẩu: xác minh pass hiện tại rồi lưu pass mới. */
-export async function changePassword(current: string, next: string): Promise<void> {
+export async function changePassword(current: string, next: string): Promise<Settings> {
   if (!(await checkPassword(current))) throw new Error('Current password is incorrect');
-  await setUserPassword(next);
+  return setUserPassword(next);
 }
 
 const TOKEN_TTL = '30d';
@@ -106,8 +107,8 @@ function passwordVersion(s: Settings): string {
   return createHmac('sha256', s.auth.jwtSecret).update(`pwv:${s.auth.userPasswordHash}`).digest('base64url');
 }
 
-export async function issueToken(): Promise<string> {
-  const s = await getSettings();
+export async function issueToken(snap?: Settings): Promise<string> {
+  const s = snap ?? (await getSettings());
   return jwt.sign({ sub: 'owner', pwv: passwordVersion(s) }, s.auth.jwtSecret, {
     expiresIn: TOKEN_TTL,
     algorithm: 'HS256',
