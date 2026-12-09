@@ -24,16 +24,27 @@ export async function requireSession(req: Request, res: Response, next: NextFunc
  * UI (curl, a script) gets nothing from the default password but the change.
  */
 export async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
-  const token = req.cookies?.[COOKIE_NAME] || bearer(req);
-  if (!token || !(await verifyToken(token))) {
+  const access = await sessionAccess(req.cookies?.[COOKIE_NAME] || bearer(req));
+  if (access === 'unauthorized') {
     res.status(401).json({ error: 'Unauthorized' });
     return;
   }
-  if (!(await hasCustomPassword())) {
+  if (access === 'mustChangePassword') {
     res.status(403).json({ error: 'Change the default password first', mustChangePassword: true });
     return;
   }
   next();
+}
+
+/**
+ * What a session token may reach: nothing, only the default-password change, or
+ * everything. requireAuth and the /ws upgrade both gate on this, so they cannot drift.
+ */
+export async function sessionAccess(
+  token: string | undefined,
+): Promise<'unauthorized' | 'mustChangePassword' | 'ok'> {
+  if (!token || !(await verifyToken(token))) return 'unauthorized';
+  return (await hasCustomPassword()) ? 'ok' : 'mustChangePassword';
 }
 
 function bearer(req: Request): string | undefined {

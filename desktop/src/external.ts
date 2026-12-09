@@ -24,3 +24,27 @@ export function isSafeExternalUrl(url: string): boolean {
     return false;
   }
 }
+
+type OpenExternal = (url: string) => void;
+
+/**
+ * The window's `setWindowOpenHandler`: app URLs open in-app, web links go to the
+ * OS browser, anything else is dropped. main.ts passes this straight through, so
+ * the test drives the same code the window runs.
+ */
+export function windowOpenHandler(base: string, openExternal: OpenExternal) {
+  return ({ url }: { url: string }): { action: 'allow' } | { action: 'deny' } => {
+    if (isAppUrl(url, base)) return { action: 'allow' };
+    if (isSafeExternalUrl(url)) openExternal(url);
+    return { action: 'deny' };
+  };
+}
+
+/** The window's `will-navigate` listener: the window itself never leaves the app's origin. */
+export function willNavigateHandler(base: string, openExternal: OpenExternal) {
+  return (event: { preventDefault(): void }, url: string): void => {
+    if (isAppUrl(url, base)) return;
+    event.preventDefault();
+    if (isSafeExternalUrl(url)) openExternal(url);
+  };
+}
