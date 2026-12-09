@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { simpleGit, type SimpleGit, type StatusResult } from 'simple-git';
 import { getSettings } from './settings.js';
@@ -316,7 +317,7 @@ async function pullImpl(): Promise<string> {
  * instead of a generic "WebObsidian auto-sync". Returns a one-line subject that
  * names the notes plus a body listing every changed path grouped by kind.
  */
-export function describeChanges(st: StatusResult): { subject: string; body: string } {
+export function describeChanges(st: Pick<StatusResult, 'files'>): { subject: string; body: string } {
   const added: string[] = [];
   const modified: string[] = [];
   const deleted: string[] = [];
@@ -494,12 +495,74 @@ async function syncImpl(message?: string): Promise<{ ok: boolean; log: string[] 
 }
 
 /**
+ * Commit the vault's pending changes onto a new local branch `branch` (parent:
+ * HEAD) WITHOUT touching the live vault: not its files, not its index, not its
+ * HEAD. The vault IS the working tree the app serves and watches, so checking
+ * it out to another ref makes the user's unsynced edits vanish (#17).
+ *
+ * A temporary `git worktree add --no-checkout` supplies a HEAD (the new branch)
+ * and an index of its own; git then runs against that worktree's git dir with
+ * the live vault as the work tree, so `add -A` reads the user's files and writes
+ * only the temporary index. The worktree is removed before this returns.
+ * Returns false, and deletes the branch again, when nothing differs from HEAD.
+ */
+async function commitPendingToBranch(g: SimpleGit, branch: string, message: string): Promise<boolean> {
+  const root = await getVaultRoot();
+  const head = await g.raw(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}']).catch(() => '');
+  if (!head.trim()) {
+    throw Object.assign(new Error('The vault has no commits yet — sync once before opening a pull request'), {
+      status: 400,
+    });
+  }
+  const wt = await fs.mkdtemp(path.join(os.tmpdir(), 'webobsidian-pr-'));
+  let committed = false;
+  try {
+    await g.raw(['worktree', 'add', '--quiet', '--no-checkout', '-b', branch, wt, 'HEAD']);
+    const wtGitDir = (await simpleGit({ baseDir: wt, trimmed: true }).raw(['rev-parse', '--absolute-git-dir'])).trim();
+    const off = (args: string[]) => g.raw(['--git-dir', wtGitDir, '--work-tree', root, ...args]);
+    await off(['read-tree', 'HEAD']);
+    await off(['add', '-A']);
+    const changes = await off(['diff', '--cached', '--name-status', '-z', 'HEAD']);
+    const files = parseNameStatusZ(changes);
+    if (!files.length) return false;
+    const { subject, body } = describeChanges({ files });
+    const finalSubject = message.trim() || subject;
+    await off(['commit', '--quiet', '-m', body ? `${finalSubject}\n\n${body}` : finalSubject]);
+    committed = true;
+    return true;
+  } finally {
+    await g.raw(['worktree', 'remove', '--force', wt]).catch(() => {});
+    await fs.rm(wt, { recursive: true, force: true }).catch(() => {});
+    await g.raw(['worktree', 'prune']).catch(() => {});
+    if (!committed) await g.deleteLocalBranch(branch, true).catch(() => {});
+  }
+}
+
+/** `git diff --name-status -z` → the `{path, index}` entries describeChanges reads. */
+function parseNameStatusZ(out: string): { path: string; index: string; working_dir: string }[] {
+  const parts = out.split('\0').filter(Boolean);
+  const files: { path: string; index: string; working_dir: string }[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const code = parts[i][0];
+    // Renames and copies carry two paths (old, new); the note is the new one.
+    if (code === 'R' || code === 'C') i++;
+    files.push({ path: parts[++i], index: code, working_dir: ' ' });
+  }
+  return files;
+}
+
+/**
  * Open a GitHub pull request for the vault's pending changes. Unlike a raw
- * GitHub Data-API push, this reuses the app's own local git clone: branch off
- * the configured base, commit everything pending via the existing
- * commitAllImpl (so the PR gets the same auto-generated per-note description
- * a manual commit would), push the branch, then open the PR through GitHub's
- * REST API with the same token already configured for git push auth.
+ * GitHub Data-API push, this reuses the app's own local git clone: commit
+ * everything pending onto a new branch `webobsidian/<ts>` off HEAD (with the
+ * same auto-generated per-note description a manual commit gets), push that
+ * branch, then open the PR through GitHub's REST API with the same token
+ * already configured for git push auth.
+ *
+ * The live vault never leaves its branch and its files are never rewritten
+ * (see commitPendingToBranch): the user's edits stay pending in the vault
+ * exactly as they were, whether this succeeds or fails. They are on the PR
+ * branch as well, and the next sync commits them to base like any other edit.
  * GitHub-only for now — self-hosting against GitLab/Bitbucket remotes isn't
  * wired up to their (different) MR/PR APIs yet.
  */
@@ -523,28 +586,33 @@ async function createPullRequestImpl(title: string, body?: string): Promise<{ ur
   if (!(await isRepo(g))) {
     throw Object.assign(new Error('Vault is not a git repository yet — run Init or Clone first'), { status: 400 });
   }
-  await recoverMerge(g);
+  // Not recoverMerge: aborting a merge rewrites the user's files. A conflicted
+  // vault is for sync to settle, not something to open a PR from.
+  const merging = await fs.access(path.join(await getVaultRoot(), '.git', 'MERGE_HEAD')).then(
+    () => true,
+    () => false,
+  );
+  if (merging) {
+    throw Object.assign(new Error('A sync left an unfinished merge — sync again before opening a pull request'), {
+      status: 409,
+    });
+  }
 
   const base = s.git.branch || 'main';
   const branch = `webobsidian/${Date.now()}`;
   const remote = await authedRemote();
   if (remote) await g.remote(['set-url', 'origin', remote]);
+  await configureIdentity(g);
 
-  await g.checkoutLocalBranch(branch);
+  if (!(await commitPendingToBranch(g, branch, title))) {
+    throw Object.assign(new Error('No pending changes to open a pull request for'), { status: 400 });
+  }
   try {
-    const commitMsg = await commitAllImpl(title);
-    if (commitMsg === 'Nothing to commit') {
-      throw Object.assign(new Error('No pending changes to open a pull request for'), { status: 400 });
-    }
     await g.push('origin', branch, ['--set-upstream']);
   } catch (e) {
-    await g.checkout(base).catch(() => {});
     await g.deleteLocalBranch(branch, true).catch(() => {});
     throw e;
   }
-  // Leave the working tree back on the base branch — the changes now live on
-  // `branch` (pushed to origin), not mid-feature-branch on the server.
-  await g.checkout(base).catch(() => {});
 
   const res = await fetch(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}/pulls`, {
     method: 'POST',

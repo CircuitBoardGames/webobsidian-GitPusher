@@ -4,7 +4,7 @@
 > Quy ước: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong.
 > Cập nhật file này **mỗi khi** một mục thay đổi trạng thái.
 
-Cập nhật lần cuối: 2026-12-09 (bảo mật — deepsec #11–#16)
+Cập nhật lần cuối: 2026-12-09 (FR-4 — deepsec #17, PRD 1.8)
 
 ---
 
@@ -445,7 +445,8 @@ Cập nhật lần cuối: 2026-12-09 (bảo mật — deepsec #11–#16)
       companion repo) seeds a group's color from its query text whenever the query changes,
       replacing the round-robin `GROUP_COLORS[i % n]` default. Deterministic across vaults/sessions.
 - [x] M28.4 Create Pull Request (FR-4): `git.ts` service gets `createPullRequest(title, body?)` —
-      branch off the configured base locally, `commitAllImpl`, push, then `POST .../pulls` via
+      commit the pending changes onto a new local branch through a temporary worktree, never checking
+      out the vault (PRD 1.8, deepsec #17), push, then `POST .../pulls` via
       GitHub's REST API using the existing `settings.git.token`. `GitStatus` gains a `githubRemote`
       flag (regex on `settings.git.remote`) so the UI only offers PR creation for github.com
       remotes. New route `POST /api/git/pull-request`.
@@ -462,6 +463,12 @@ Cập nhật lần cuối: 2026-12-09 (bảo mật — deepsec #11–#16)
   this session) — exercise both against a real git-backed vault before relying on them.
 
 ### Nhật ký tiến độ
+- 2026-12-09 (deepsec #17, PRD 1.8): Create Pull Request no longer checks the vault out to the PR branch and
+  back. It commits through `git worktree add --no-checkout` (own HEAD and index, the vault as work tree), so the
+  vault's files, index and HEAD are untouched on success and on failure; before, the edits vanished from the
+  live vault, and a failed push deleted the only commit holding them. An unfinished merge is a 409 instead of
+  `recoverMerge`. `server/test/git-pull-request.test.ts` drives `POST /api/git/pull-request` against a real
+  vault repo and bare origin (only the GitHub REST call is faked).
 - 2026-12-09 (review follow-up, lows): canvas link nodes render an `href` only for http(s);
   `browseFolder` uses `effectiveRoots()` instead of its own copy of the fallback chain; unused test imports dropped.
 - 2026-12-09 (review follow-up, PRD 1.7 (g)): while on the default password, `POST /auth/login` with a

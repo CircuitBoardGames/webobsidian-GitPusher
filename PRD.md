@@ -1,7 +1,14 @@
 # PRD — WebObsidian
 
 > Product Requirements Document
-> Phiên bản: 1.7 · Cập nhật: 2026-12-09 · Trạng thái: Draft
+> Phiên bản: 1.8 · Cập nhật: 2026-12-09 · Trạng thái: Draft
+> Changelog 1.8 (FR-4 — deepsec #17, mất dữ liệu): "Create Pull Request" **không bao giờ động vào working tree
+> của vault** — không checkout branch khác, không ghi file, không đổi index hay HEAD. Commit cho PR được tạo
+> trong một `git worktree add --no-checkout` tạm (HEAD + index riêng, work tree trỏ vào vault), rồi push branch
+> đó. Trước đây server checkout branch PR, commit, rồi `git checkout <base>`: các sửa đổi chưa sync biến mất
+> khỏi vault đang mở, và khi push lỗi thì branch bị xoá nên mất hẳn. Giờ thay đổi đang chờ vẫn nằm nguyên trong
+> vault dù PR thành công hay thất bại (lần sync sau vẫn commit chúng lên base như mọi sửa đổi khác). Vault đang
+> dở merge → 409 (không tự `merge --abort` vì việc đó ghi lại file); vault chưa có commit nào → 400.
 > Changelog 1.7 (bảo mật — deepsec #11–#16): (a) bắt buộc đổi pass mặc định được enforce **ở server**
 > (requireAuth và `/ws` trả 403 `mustChangePassword` cho tới khi đổi pass); (b) Agent API `/api/v1/notes/*`
 > chỉ nhận note `.md`/`.markdown`, không đi vào thư mục bắt đầu bằng dấu chấm; (c) `ALLOWED_ROOTS` chỉ có thể
@@ -287,7 +294,8 @@ webobsidian/
 - **Tạo Pull Request từ thay đổi đang chờ**: panel nổi "Changes" (góc dưới-phải) hiển thị số file
   mới/sửa/staged (từ `GET /api/git/status`, đã có sẵn `describeChanges`). Nút "Create Pull Request"
   (chỉ hiện khi git sync bật **và** remote là `github.com`): tạo branch cục bộ
-  `webobsidian/<timestamp>`, commit toàn bộ thay đổi (`commitAll`), push, rồi gọi GitHub REST API
+  `webobsidian/<timestamp>` từ HEAD, commit toàn bộ thay đổi lên branch đó **qua một worktree tạm, không
+  checkout vault** (PRD 1.8: file, index và HEAD của vault giữ nguyên, kể cả khi lỗi), push, rồi gọi GitHub REST API
   `POST /repos/{owner}/{repo}/pulls` bằng token đã cấu hình ở Settings → Git (cần scope `repo`) —
   không phải Data API thô (blob/tree/commit) mà tái dùng git clone cục bộ sẵn có của app. Trả về
   link PR. GitLab/Bitbucket remote: chưa hỗ trợ (out of scope đợt này).
