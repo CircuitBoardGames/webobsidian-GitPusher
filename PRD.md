@@ -5,7 +5,8 @@
 > Changelog 1.7 (bảo mật — deepsec #11–#16): (a) bắt buộc đổi pass mặc định được enforce **ở server**
 > (requireAuth và `/ws` trả 403 `mustChangePassword` cho tới khi đổi pass); (b) Agent API `/api/v1/notes/*`
 > chỉ nhận note `.md`/`.markdown`, không đi vào thư mục bắt đầu bằng dấu chấm; (c) `ALLOWED_ROOTS` chỉ có thể
-> thu hẹp, không mở rộng từ request; (d) đường dẫn đã resolve nằm trong `.git` bị từ chối; (e) desktop chỉ mở
+> thu hẹp, không mở rộng từ request; (d) đường dẫn đã resolve nằm trong `.git` bị từ chối,
+> kể cả các tên NTFS/APFS mở ra `.git` (`.git.`, `.git `, `GIT~1`, `.git::$INDEX_ALLOCATION`, ký tự zero-width); (e) desktop chỉ mở
 > link ngoài `http(s)` và không điều hướng cửa sổ ra khỏi origin của app.
 > Changelog 1.6 (FR-2/FR-3/FR-4 — public-fork feature set, theo yêu cầu người dùng): (a) **FR-3**
 > login screen giờ có vault-folder text field + file browser pre-auth (`GET /auth/browse`), cùng
@@ -453,7 +454,8 @@ Express + SPA hiện có (không fork code, không đổi kiến trúc) — nên
 
 ## 4. Yêu cầu phi chức năng (NFR)
 - **Bảo mật**: password hash scrypt, JWT secret tự sinh, API key hash khi lưu, path traversal guard
-  (chặn `..`, segment `.git`, symlink thoát vault), CORS hạn chế, rate limiting (cả `/auth/login`:
+  (chặn `..`, segment `.git` — kể cả alias trên NTFS/APFS: dấu chấm/khoảng trắng cuối, tên 8.3 `GIT~1`,
+  hậu tố ADS `:...`, ký tự zero-width mà HFS+/APFS bỏ qua — symlink thoát vault), CORS hạn chế, rate limiting (cả `/auth/login`:
   10 lần/15 phút — **khóa theo địa chỉ socket TCP thật, không theo `req.ip`/`X-Forwarded-For`** nên
   không thể bypass bằng cách xoay vòng XFF, **bất kể cấu hình `trust proxy`**; vì vậy `trust proxy` để
   mặc định bật (`true`, qua `TRUST_PROXY`) cho `X-Forwarded-Proto`/Secure-cookie hoạt động sau proxy). Bắt buộc đổi mật khẩu mặc định (`123456`) ngay sau lần đăng nhập đầu

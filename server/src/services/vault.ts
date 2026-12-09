@@ -50,12 +50,28 @@ export async function getVaultRoot(): Promise<string> {
   return path.resolve(s.vault.path);
 }
 
+// Code points HFS+/APFS ignore when comparing names (git's is_hfs_dotgit list).
+const HFS_IGNORABLE = /[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]/g;
+
 /**
- * True when a path has a `.git` segment, in any case: on a case-insensitive
- * filesystem `.GIT/config` is `.git/config`.
+ * The name a segment opens on the filesystem that will see it: case-folded; NTFS
+ * drops an alternate-data-stream suffix (`.git::$INDEX_ALLOCATION`, `.git:`) and
+ * trailing dots and spaces (`.git.`, `.git `); HFS+/APFS skip zero-width code points.
+ */
+function fsName(seg: string): string {
+  return seg.replace(HFS_IGNORABLE, '').split(':')[0].replace(/[. ]+$/, '').toLowerCase();
+}
+
+/**
+ * True when a path has a segment that opens the vault's `.git` on some filesystem
+ * the server runs on (the desktop app runs it on NTFS and APFS): `.git` in any
+ * case, its aliases above, or its NTFS 8.3 short name (`GIT~1`).
  */
 function hasGitSegment(rel: string): boolean {
-  return rel.split(/[\\/]/).some((seg) => seg.toLowerCase() === '.git');
+  return rel.split(/[\\/]/).some((seg) => {
+    const name = fsName(seg);
+    return name === '.git' || /^git~\d+$/.test(name);
+  });
 }
 
 /** Resolve a vault-relative path to an absolute one, refusing traversal. */

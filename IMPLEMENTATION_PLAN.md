@@ -462,6 +462,9 @@ Cập nhật lần cuối: 2026-12-09 (bảo mật — deepsec #11–#16)
   this session) — exercise both against a real git-backed vault before relying on them.
 
 ### Nhật ký tiến độ
+- 2026-12-09 (review follow-up, PRD 1.7): the `.git` segment check normalises each segment first
+  (NTFS trailing dots/spaces and `:` stream suffix, 8.3 `GIT~n`, HFS+/APFS zero-width code points);
+  `server/test/vault-git-alias.test.ts`.
 - 2026-12-09: Security hardening for deepsec #11–#16 (PRD 1.7): server-enforced default-password change,
   agent notes API limited to .md/.markdown outside dot-folders, allowed roots narrow-only, `.git` paths refused,
   desktop opens only http(s) externally. First automated tests (server/test, desktop/test) and a CI Test step.
