@@ -30,6 +30,15 @@ async function applyVaultPathIfProvided(vaultPath: unknown): Promise<void> {
   });
 }
 
+/**
+ * A vault picked on the login screen takes effect only once the owner has their own
+ * password. While it is still the well-known 123456, anyone could log in and repoint
+ * the instance (review M1), so the pick is refused, not ignored, and the user is told
+ * how to get there. The folder browser behind the picker follows the same rule.
+ */
+const VAULT_PICK_NEEDS_PASSWORD =
+  'Set your own password before choosing a vault: log in without a vault path, change the password, then pick the vault';
+
 // A `Secure` cookie is silently dropped by browsers over plain http://, so tying
 // it to NODE_ENV broke HTTP-only self-hosting (every API call 401'd → blank UI).
 // Default 'auto' = match the request's actual transport (honours X-Forwarded-Proto
@@ -77,10 +86,15 @@ authRouter.post(
 
 /** Safe folder browser for the login screen's vault picker — pre-auth by
  * necessity (there's no session yet to gate on), scoped to the same
- * ALLOWED_ROOTS containment check as the post-auth Settings browser. */
+ * ALLOWED_ROOTS containment check as the post-auth Settings browser. It lists
+ * folder names only (see PRD FR-3), and none while on the default password. */
 authRouter.get(
   '/browse',
   asyncHandler(async (req, res) => {
+    if (!(await hasCustomPassword())) {
+      res.status(403).json({ error: VAULT_PICK_NEEDS_PASSWORD });
+      return;
+    }
     res.json(await browseFolder(req.query.dir ? String(req.query.dir) : undefined));
   }),
 );
@@ -117,6 +131,10 @@ authRouter.post(
     const { password, vaultPath } = req.body ?? {};
     if (typeof password !== 'string' || !(await checkPassword(password))) {
       res.status(401).json({ error: 'Invalid password' });
+      return;
+    }
+    if (typeof vaultPath === 'string' && vaultPath.trim() && !(await hasCustomPassword())) {
+      res.status(403).json({ error: VAULT_PICK_NEEDS_PASSWORD });
       return;
     }
     await applyVaultPathIfProvided(vaultPath);

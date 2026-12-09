@@ -462,6 +462,9 @@ Cập nhật lần cuối: 2026-12-09 (bảo mật — deepsec #11–#16)
   this session) — exercise both against a real git-backed vault before relying on them.
 
 ### Nhật ký tiến độ
+- 2026-12-09 (review follow-up, PRD 1.7 (g)): while on the default password, `POST /auth/login` with a
+  `vaultPath` gets 403 and `GET /auth/browse` gets 403; both work once the password is changed. Browse stays
+  public after that, by design (FR-3 records why). `server/test/auth-vault-pick.test.ts`.
 - 2026-12-09 (review follow-up, PRD 1.7 (f)): a password change ends every session issued before it —
   JWTs carry `pwv`, an HMAC of `auth.userPasswordHash`, checked by `verifyToken`; `/ws` sockets of stale
   sessions are closed (1008) and the web client reconnects; `/auth/change-password` returns a fresh cookie;

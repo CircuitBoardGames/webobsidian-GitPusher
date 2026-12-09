@@ -9,7 +9,8 @@
 > kể cả các tên NTFS/APFS mở ra `.git` (`.git.`, `.git `, `GIT~1`, `.git::$INDEX_ALLOCATION`, ký tự zero-width); (e) desktop chỉ mở
 > link ngoài `http(s)` và không điều hướng cửa sổ ra khỏi origin của app; (f) đổi mật khẩu làm **mọi phiên cấp trước đó
 > hết hiệu lực** (JWT mang claim `pwv` gắn với `auth.userPasswordHash`, kiểm ở mọi request và lúc upgrade `/ws`; socket
-> `/ws` đang mở của phiên cũ bị đóng); `/auth/change-password` cấp cookie mới cho người gọi, desktop đăng nhập lại.
+> `/ws` đang mở của phiên cũ bị đóng); `/auth/change-password` cấp cookie mới cho người gọi, desktop đăng nhập lại; (g) khi còn pass mặc định, login
+> không được kèm `vaultPath` (403) và `GET /auth/browse` trả 403 — chọn vault ở màn login chỉ có hiệu lực sau khi đã đổi pass.
 > Changelog 1.6 (FR-2/FR-3/FR-4 — public-fork feature set, theo yêu cầu người dùng): (a) **FR-3**
 > login screen giờ có vault-folder text field + file browser pre-auth (`GET /auth/browse`), cùng
 > URL query autofill (`?vaultPath=...`) cho field không nhạy cảm — password không hỗ trợ autofill
@@ -262,6 +263,14 @@ webobsidian/
   submit cùng password → server đổi `settings.vault.path` trước khi hoàn tất login, validate bằng
   `assertVaultPathAllowed` (403 nếu ngoài allowed roots). Endpoint `GET /auth/browse` cố tình public
   (không có session trước khi vault được chọn) — chỉ đọc tên thư mục, không đọc nội dung file.
+  - **Chỉ sau khi đã đổi pass mặc định**: khi `auth.userPasswordHash` còn rỗng, `POST /auth/login` kèm
+    `vaultPath` trả 403 (không đổi vault) và `GET /auth/browse` trả 403 — ai cũng biết `123456`, nên không
+    ai được dùng nó để trỏ instance sang thư mục khác hay liệt kê thư mục. Người dùng đăng nhập không kèm
+    vault, đổi pass, rồi chọn vault (login lần sau hoặc Settings).
+  - Vì sao `/auth/browse` vẫn public sau khi đã đổi pass: picker cần nó trước khi có session; nó chỉ trả
+    tên thư mục (không file, không nội dung) và chỉ trong `ALLOWED_ROOTS` — operator thu hẹp phạm vi lộ bằng
+    `ALLOWED_ROOTS`. Rủi ro còn lại được chấp nhận: ai chạm tới cổng đều liệt kê được tên thư mục trong
+    allowed roots. Muốn đóng hẳn thì phải đổi UX (picker gửi kèm password, rate limit chỉ đếm lần sai).
 - **URL query autofill**: `?vaultPath=/abs/path` tự điền ô vault path trên login rồi bị xoá khỏi
   URL (`history.replaceState`) — dùng cho setup tự động hoá. Trường password **không** hỗ trợ autofill
   qua URL (query string bị log bởi proxy/CDN và lưu trong browser history).
