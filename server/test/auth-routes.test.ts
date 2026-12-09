@@ -45,7 +45,7 @@ let renewed = '';
 test('the default password logs in, and says it must be changed', async () => {
   const res = await post('/auth/login', { password: '123456' });
   assert.equal(res.status, 200);
-  assert.equal((await res.json()).mustChangePassword, true);
+  assert.equal(((await res.json()) as { mustChangePassword: boolean }).mustChangePassword, true);
   defaultSession = sessionCookie(res) ?? '';
   assert.ok(defaultSession);
 });
@@ -53,7 +53,7 @@ test('the default password logs in, and says it must be changed', async () => {
 test('a requireAuth router refuses the default-password session', async () => {
   const res = await get('/api/settings', defaultSession);
   assert.equal(res.status, 403);
-  assert.equal((await res.json()).mustChangePassword, true);
+  assert.equal(((await res.json()) as { mustChangePassword: boolean }).mustChangePassword, true);
 });
 
 test('/ws refuses the default-password session', async () => {

@@ -66,7 +66,7 @@ test('the four verbs still work on a note__control', async () => {
   assert.equal((await call('PATCH', 'Agent/a.md', { append: 'more\n' })).status, 200);
   const got = await call('GET', 'Agent/a.md');
   assert.equal(got.status, 200);
-  assert.equal((await got.json()).content, '# a\nmore\n');
+  assert.equal(((await got.json()) as { content: string }).content, '# a\nmore\n');
   assert.equal((await call('DELETE', 'Agent/a.md')).status, 200);
   assert.equal(existsSync(path.join(root, 'Agent', 'a.md')), false);
 });
