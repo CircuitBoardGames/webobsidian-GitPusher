@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -52,10 +52,27 @@ test('a session on the default password can still reach the password change', as
   assert.equal(out.next, true);
 });
 
-test('once the password is changed the same session passes requireAuth__control', async () => {
+test('a session minted on the default password is refused after the change', async () => {
+  // Whoever logged in with 123456 before the owner changed it must not keep a
+  // 30-day session past the change (review H1).
   const token = await auth.issueToken();
   await auth.setUserPassword('a-real-password');
   assert.equal(await auth.checkPassword(auth.DEFAULT_PASSWORD), false);
+  const out = await run(mw.requireAuth, token);
+  assert.equal(out.next, false);
+  assert.equal(out.status, 401);
+  assert.equal((await run(mw.requireSession, token)).next, false);
+});
+
+test('a session minted before a later change is refused too', async () => {
+  const token = await auth.issueToken();
+  assert.equal((await run(mw.requireAuth, token)).next, true);
+  await auth.setUserPassword('another-password');
+  assert.equal((await run(mw.requireAuth, token)).status, 401);
+});
+
+test('a session minted after the change passes requireAuth__control', async () => {
+  const token = await auth.issueToken();
   const out = await run(mw.requireAuth, token);
   assert.equal(out.next, true);
 });

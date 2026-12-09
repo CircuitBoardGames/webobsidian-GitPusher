@@ -1,7 +1,7 @@
 import type http from 'node:http';
-import { WebSocketServer } from 'ws';
+import { WebSocketServer, type WebSocket } from 'ws';
 import { COOKIE_NAME, sessionAccess } from './middleware/auth.js';
-import { setBroadcaster } from './services/realtime.js';
+import { setBroadcaster, setStaleSessionReaper } from './services/realtime.js';
 
 // --- WebSocket: broadcast filesystem & UI-state events to connected clients ----
 // Auth-gated: the WS stream leaks vault structure (paths of created/changed/deleted
@@ -10,6 +10,7 @@ import { setBroadcaster } from './services/realtime.js';
 // http.Server.
 export function setupWebsocket(server: http.Server): WebSocketServer {
   const wss = new WebSocketServer({ noServer: true });
+  const tokens = new WeakMap<WebSocket, string>();
 
   server.on('upgrade', (req, socket, head) => {
     let pathname = '';
@@ -30,12 +31,23 @@ export function setupWebsocket(server: http.Server): WebSocketServer {
         socket.destroy();
         return;
       }
-      wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        tokens.set(ws, token!);
+        wss.emit('connection', ws, req);
+      });
     })();
   });
 
   wss.on('connection', (ws) => {
     ws.send(JSON.stringify({ type: 'hello' }));
+  });
+  // After a password change: a socket opened by a session that no longer verifies
+  // is closed (1008); the client reconnects with its new cookie.
+  setStaleSessionReaper(async () => {
+    for (const client of wss.clients) {
+      const token = tokens.get(client);
+      if (!token || (await sessionAccess(token)) !== 'ok') client.close(1008, 'Session expired');
+    }
   });
   setBroadcaster((msg) => {
     const data = JSON.stringify(msg);

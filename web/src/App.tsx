@@ -71,11 +71,14 @@ export default function App() {
       .catch(() => {});
     useStore.getState().loadShares(); // badge shared notes in the file tree
     loadPlugins().catch(() => {});
-    // websocket live updates
+    // websocket live updates. Reconnects when the server closes it: a password
+    // change closes every socket and hands this tab a new session cookie.
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    const ws = new WebSocket(`${proto}://${location.host}/ws`);
+    let ws: WebSocket;
+    let stopped = false;
+    let retryTimer: number | undefined;
     let treeTimer: number | undefined;
-    ws.onmessage = (ev) => {
+    const onMessage = (ev: MessageEvent) => {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'fs') {
@@ -90,7 +93,17 @@ export default function App() {
         /* ignore */
       }
     };
+    const connect = () => {
+      ws = new WebSocket(`${proto}://${location.host}/ws`);
+      ws.onmessage = onMessage;
+      ws.onclose = () => {
+        if (!stopped) retryTimer = window.setTimeout(connect, 3000);
+      };
+    };
+    connect();
     return () => {
+      stopped = true;
+      window.clearTimeout(retryTimer);
       window.clearTimeout(treeTimer);
       ws.close();
     };

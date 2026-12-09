@@ -462,6 +462,12 @@ Cập nhật lần cuối: 2026-12-09 (bảo mật — deepsec #11–#16)
   this session) — exercise both against a real git-backed vault before relying on them.
 
 ### Nhật ký tiến độ
+- 2026-12-09 (review follow-up, PRD 1.7 (f)): a password change ends every session issued before it —
+  JWTs carry `pwv`, an HMAC of `auth.userPasswordHash`, checked by `verifyToken`; `/ws` sockets of stale
+  sessions are closed (1008) and the web client reconnects; `/auth/change-password` returns a fresh cookie;
+  desktop `autoLogin` logs in again after promoting its secret. Pre-upgrade tokens (no `pwv`) are refused once.
+  Verified by `auth-default-password.test.ts` and `auth-routes.test.ts`; desktop and web parts by reading only
+  (no electron or react in the offline sandbox).
 - 2026-12-09 (review follow-up): tests now drive the real wiring, not only the helpers — the agent
   notes routes (`agent-routes.test.ts`), authRouter + a requireAuth router + the `/ws` upgrade
   (`auth-routes.test.ts`), `PUT /api/settings` (`settings-route.test.ts`), and the desktop window

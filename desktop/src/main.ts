@@ -190,26 +190,33 @@ function tokenFromSetCookie(setCookie: string[]): string | undefined {
 // then seed the JWT into the window's session cookie jar so the BrowserWindow is
 // authenticated with no login prompt. If still on the default password, promote
 // the secret to the custom password (via Bearer auth) so the UI doesn't force a
-// password change on first launch. JWTs survive the password change (signed with
-// a stable jwtSecret), so the same token stays valid for the window.
+// password change on first launch. A password change ends every session issued
+// before it, this one included, so log in again afterwards for the window's token.
 async function autoLogin(port: number, secret: string): Promise<void> {
   try {
-    const login = await apiRequest('POST', `${baseUrl(port)}/auth/login`, { password: secret });
-    if (login.status !== 200) return;
-    const token = tokenFromSetCookie(login.setCookie);
-    if (!token) return;
+    const login = async () => {
+      const res = await apiRequest('POST', `${baseUrl(port)}/auth/login`, { password: secret });
+      return res.status === 200 ? { res, token: tokenFromSetCookie(res.setCookie) } : null;
+    };
+    let signedIn = await login();
+    if (!signedIn?.token) return;
 
     const mustChange = Boolean(
-      login.json && typeof login.json === 'object' && (login.json as { mustChangePassword?: boolean }).mustChangePassword,
+      signedIn.res.json &&
+        typeof signedIn.res.json === 'object' &&
+        (signedIn.res.json as { mustChangePassword?: boolean }).mustChangePassword,
     );
     if (mustChange) {
       await apiRequest(
         'POST',
         `${baseUrl(port)}/auth/change-password`,
         { currentPassword: secret, newPassword: secret },
-        { Authorization: `Bearer ${token}` },
+        { Authorization: `Bearer ${signedIn.token}` },
       );
+      signedIn = await login();
+      if (!signedIn?.token) return;
     }
+    const token = signedIn.token;
 
     await session.defaultSession.cookies.set({
       url: baseUrl(port),

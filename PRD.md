@@ -7,7 +7,9 @@
 > chỉ nhận note `.md`/`.markdown`, không đi vào thư mục bắt đầu bằng dấu chấm; (c) `ALLOWED_ROOTS` chỉ có thể
 > thu hẹp, không mở rộng từ request; (d) đường dẫn đã resolve nằm trong `.git` bị từ chối,
 > kể cả các tên NTFS/APFS mở ra `.git` (`.git.`, `.git `, `GIT~1`, `.git::$INDEX_ALLOCATION`, ký tự zero-width); (e) desktop chỉ mở
-> link ngoài `http(s)` và không điều hướng cửa sổ ra khỏi origin của app.
+> link ngoài `http(s)` và không điều hướng cửa sổ ra khỏi origin của app; (f) đổi mật khẩu làm **mọi phiên cấp trước đó
+> hết hiệu lực** (JWT mang claim `pwv` gắn với `auth.userPasswordHash`, kiểm ở mọi request và lúc upgrade `/ws`; socket
+> `/ws` đang mở của phiên cũ bị đóng); `/auth/change-password` cấp cookie mới cho người gọi, desktop đăng nhập lại.
 > Changelog 1.6 (FR-2/FR-3/FR-4 — public-fork feature set, theo yêu cầu người dùng): (a) **FR-3**
 > login screen giờ có vault-folder text field + file browser pre-auth (`GET /auth/browse`), cùng
 > URL query autofill (`?vaultPath=...`) cho field không nhạy cảm — password không hỗ trợ autofill
@@ -245,7 +247,12 @@ webobsidian/
 - **Mật khẩu override (khôi phục khi quên pass):** `auth.passwordHash` trong `data/settings.json`
   (sửa tay, dạng scrypt hash) **hoặc** biến môi trường `WEBOBSIDIAN_PASSWORD` (plaintext). Login
   chấp nhận pass override **bất kể** người dùng đã đổi pass hay chưa. Mặc định không có override.
-- Đăng nhập 1 password → JWT trong httpOnly cookie.
+- Đăng nhập 1 password → JWT trong httpOnly cookie. JWT mang claim `pwv` (HMAC bằng `jwtSecret` của
+  `auth.userPasswordHash`, rỗng khi còn pass mặc định), kiểm ở mọi request và ở upgrade `/ws`: **đổi mật khẩu
+  (hoặc xoá tay `userPasswordHash`) làm mọi phiên cấp trước đó hết hiệu lực**, kể cả phiên mở bằng `123456`
+  trước khi chủ đổi pass; WebSocket đang mở của các phiên đó bị đóng (1008) và client tự kết nối lại.
+  `/auth/change-password` trả cookie phiên mới cho chính người gọi. Token cấp trước bản này (không có `pwv`)
+  bị từ chối: mọi người đăng nhập lại một lần sau khi nâng cấp.
 - Bắt buộc đổi pass mặc định được enforce **ở server**: khi `auth.userPasswordHash` còn rỗng, mọi
   route cần auth (và `/ws`) trả 403 `{ mustChangePassword: true }`, chỉ trừ `/auth/change-password`
   và `/auth/me` — client bỏ qua UI (curl, script) cũng không dùng được pass `123456`.
@@ -437,7 +444,7 @@ Express + SPA hiện có (không fork code, không đổi kiến trúc) — nên
   **File → Switch Vault…** đổi vault (relaunch để re-index), **Open Vault/Data Folder**, **Open Logs**.
 - **Đăng nhập liền mạch**: app tự sinh **mật khẩu ngẫu nhiên/máy** lưu trong `userData`, truyền qua
   `WEBOBSIDIAN_PASSWORD` (override) → **auto-login** (seed cookie JWT vào session của cửa sổ) và tự đặt
-  password tuỳ chỉnh để **không bắt đổi mật khẩu** lần đầu. Người dùng không phải gõ password; vẫn có thể
+  password tuỳ chỉnh để **không bắt đổi mật khẩu** lần đầu (rồi đăng nhập lại, vì đổi pass làm phiên cũ hết hiệu lực). Người dùng không phải gõ password; vẫn có thể
   đổi trong Settings.
 - **Đa nền tảng / đa kiến trúc**: vì server **không có native module runtime**, cross-arch chỉ là đóng gói
   Electron binary tương ứng. Đóng gói bằng **electron-builder**: macOS `dmg`+`zip` (arm64/x64), Windows

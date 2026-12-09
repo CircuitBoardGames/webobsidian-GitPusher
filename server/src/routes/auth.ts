@@ -104,7 +104,9 @@ authRouter.post(
       res.status(401).json({ error: 'Current password is incorrect' });
       return;
     }
-    res.json({ ok: true });
+    // The change ended every session issued before it, the caller's included:
+    // hand the caller a new one so the client carries on without logging in again.
+    res.cookie(COOKIE_NAME, await issueToken(), cookieOpts(req)).json({ ok: true });
   }),
 );
 

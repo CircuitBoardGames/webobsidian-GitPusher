@@ -1,7 +1,8 @@
-import { scrypt, randomBytes, timingSafeEqual, createHash } from 'node:crypto';
+import { scrypt, randomBytes, timingSafeEqual, createHash, createHmac } from 'node:crypto';
 import { promisify } from 'node:util';
 import jwt from 'jsonwebtoken';
-import { getSettings, updateSettings } from './settings.js';
+import { getSettings, updateSettings, type Settings } from './settings.js';
+import { closeStaleSessions } from './realtime.js';
 import { config } from '../config.js';
 
 const scryptAsync = promisify(scrypt);
@@ -48,7 +49,10 @@ export async function hasCustomPassword(): Promise<boolean> {
   return Boolean(s.auth.userPasswordHash);
 }
 
-/** Lưu mật khẩu người dùng mới (ghi đè pass mặc định/pass cũ). */
+/**
+ * Lưu mật khẩu người dùng mới (ghi đè pass mặc định/pass cũ). Mọi phiên cấp trước
+ * đó hết hiệu lực (xem passwordVersion) và WebSocket đang mở của chúng bị đóng.
+ */
 export async function setUserPassword(password: string): Promise<void> {
   if (password.length < MIN_PASSWORD_LEN) {
     throw new Error(`Password must be at least ${MIN_PASSWORD_LEN} characters`);
@@ -57,6 +61,7 @@ export async function setUserPassword(password: string): Promise<void> {
   await updateSettings((d) => {
     d.auth.userPasswordHash = hash;
   });
+  await closeStaleSessions();
 }
 
 /**
@@ -90,9 +95,20 @@ export async function changePassword(current: string, next: string): Promise<voi
 
 const TOKEN_TTL = '30d';
 
+/**
+ * Which password a session was issued under: a MAC of the stored user password hash
+ * (empty while on the default 123456). Carried in the token as `pwv` and compared on
+ * every request, so changing the password, or clearing it by hand in settings.json,
+ * ends every session issued before. Keyed by jwtSecret so the token reveals nothing
+ * about the hash.
+ */
+function passwordVersion(s: Settings): string {
+  return createHmac('sha256', s.auth.jwtSecret).update(`pwv:${s.auth.userPasswordHash}`).digest('base64url');
+}
+
 export async function issueToken(): Promise<string> {
   const s = await getSettings();
-  return jwt.sign({ sub: 'owner' }, s.auth.jwtSecret, {
+  return jwt.sign({ sub: 'owner', pwv: passwordVersion(s) }, s.auth.jwtSecret, {
     expiresIn: TOKEN_TTL,
     algorithm: 'HS256',
   });
@@ -102,13 +118,19 @@ export async function issueToken(): Promise<string> {
  * Xác minh token phiên CHỦ SỞ HỮU. Ngoài chữ ký hợp lệ, token bắt buộc phải có
  * `sub === 'owner'` và dùng đúng thuật toán HS256. Điều này ngăn các token khác
  * cũng ký bằng cùng `jwtSecret` (ví dụ unlock-cookie của share công khai, mang
- * `sub: 'share'`) bị tái sử dụng như một phiên owner đầy đủ.
+ * `sub: 'share'`) bị tái sử dụng như một phiên owner đầy đủ. Token còn phải mang
+ * `pwv` của mật khẩu hiện tại: phiên cấp trước lần đổi pass gần nhất bị từ chối.
  */
 export async function verifyToken(token: string): Promise<boolean> {
   try {
     const s = await getSettings();
     const payload = jwt.verify(token, s.auth.jwtSecret, { algorithms: ['HS256'] });
-    return typeof payload === 'object' && payload !== null && payload.sub === 'owner';
+    return (
+      typeof payload === 'object' &&
+      payload !== null &&
+      payload.sub === 'owner' &&
+      payload.pwv === passwordVersion(s)
+    );
   } catch {
     return false;
   }
