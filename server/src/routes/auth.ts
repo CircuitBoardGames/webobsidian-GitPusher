@@ -1,6 +1,6 @@
 import { Router, type Request } from 'express';
 import { asyncHandler } from '../middleware/error.js';
-import { COOKIE_NAME, requireAuth } from '../middleware/auth.js';
+import { COOKIE_NAME, requireSession } from '../middleware/auth.js';
 import {
   isPasswordSet,
   hasCustomPassword,
@@ -87,7 +87,7 @@ authRouter.get(
 
 authRouter.post(
   '/change-password',
-  requireAuth,
+  requireSession, // the one thing a session on the default password may do
   asyncHandler(async (req, res) => {
     const { currentPassword, newPassword } = req.body ?? {};
     if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
@@ -131,7 +131,7 @@ authRouter.post('/logout', (_req, res) => {
 
 authRouter.get(
   '/me',
-  requireAuth,
+  requireSession, // tells the UI it must force the change
   asyncHandler(async (_req, res) => {
     res.json({ authenticated: true, mustChangePassword: !(await hasCustomPassword()) });
   }),

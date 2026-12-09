@@ -185,26 +185,39 @@ export async function updateSettings(
   return validated;
 }
 
-/** The roots a new vault path (or the folder browser) may live under. */
-export async function effectiveRoots(newAllowed?: unknown): Promise<string[]> {
+/**
+ * The roots a new vault path (or the folder browser) may live under: the
+ * persisted ones, else ALLOWED_ROOTS, else the home dir. Never taken from a
+ * request: a check against roots the same request supplies passes anything.
+ */
+export async function effectiveRoots(): Promise<string[]> {
   const s = await getSettings();
-  const fromBody = Array.isArray(newAllowed)
-    ? (newAllowed as unknown[]).filter((r): r is string => typeof r === 'string')
-    : [];
-  const roots = fromBody.length
-    ? fromBody
-    : s.vault.allowedRoots.length
-      ? s.vault.allowedRoots
-      : config.allowedRoots.length
-        ? config.allowedRoots
-        : [os.homedir()];
+  const roots = s.vault.allowedRoots.length
+    ? s.vault.allowedRoots
+    : config.allowedRoots.length
+      ? config.allowedRoots
+      : [os.homedir()];
   return roots.map((r) => path.resolve(r));
 }
 
-export async function assertVaultPathAllowed(v: { path: string; allowedRoots?: unknown }): Promise<void> {
+function isWithin(target: string, roots: string[]): boolean {
+  return roots.some((r) => target === r || target.startsWith(r + path.sep));
+}
+
+/**
+ * A request may narrow the allowed roots, never widen them: every root it would
+ * leave persisted must sit under one of `cap`, the effective roots before it.
+ */
+export function assertRootsWithin(roots: string[], cap: string[]): void {
+  if (!roots.every((r) => isWithin(path.resolve(r), cap))) {
+    throw Object.assign(new Error('Allowed roots may only be narrowed'), { status: 403 });
+  }
+}
+
+export async function assertVaultPathAllowed(v: { path: string }): Promise<void> {
   const target = path.resolve(String(v.path));
-  const roots = await effectiveRoots(v.allowedRoots);
-  const within = roots.some((r) => target === r || target.startsWith(r + path.sep));
+  const roots = await effectiveRoots();
+  const within = isWithin(target, roots);
   if (!within) {
     throw Object.assign(new Error('Vault path is outside the allowed roots'), { status: 403 });
   }

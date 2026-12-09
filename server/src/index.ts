@@ -14,7 +14,7 @@ import { config } from './config.js';
 import { loadSettings, getSettings, setPasswordIfInitial } from './bootstrap.js';
 import { errorHandler } from './middleware/error.js';
 import { COOKIE_NAME } from './middleware/auth.js';
-import { verifyToken } from './services/auth.js';
+import { verifyToken, hasCustomPassword } from './services/auth.js';
 import { authRouter } from './routes/auth.js';
 import { filesRouter } from './routes/files.js';
 import { searchRouter } from './routes/search.js';
@@ -168,7 +168,8 @@ function setupWebsocket(server: http.Server) {
     }
     const token = cookieValue(req.headers.cookie, COOKIE_NAME) ?? bearerToken(req.headers.authorization);
     void (async () => {
-      if (!token || !(await verifyToken(token))) {
+      // Same gate as requireAuth: no live updates until the default password is changed.
+      if (!token || !(await verifyToken(token)) || !(await hasCustomPassword())) {
         socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
         socket.destroy();
         return;

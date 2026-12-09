@@ -50,6 +50,14 @@ export async function getVaultRoot(): Promise<string> {
   return path.resolve(s.vault.path);
 }
 
+/**
+ * True when a path has a `.git` segment, in any case: on a case-insensitive
+ * filesystem `.GIT/config` is `.git/config`.
+ */
+function hasGitSegment(rel: string): boolean {
+  return rel.split(/[\\/]/).some((seg) => seg.toLowerCase() === '.git');
+}
+
 /** Resolve a vault-relative path to an absolute one, refusing traversal. */
 export async function resolveInVault(relPath: string): Promise<string> {
   const root = await getVaultRoot();
@@ -61,7 +69,7 @@ export async function resolveInVault(relPath: string): Promise<string> {
   }
   // Never resolve into the vault's own git metadata: an authenticated write to
   // e.g. .git/hooks/post-merge would execute on the next git sync.
-  if (path.relative(root, abs).split(path.sep).includes('.git')) {
+  if (hasGitSegment(path.relative(root, abs))) {
     throw Object.assign(new Error('Path not allowed'), { status: 400 });
   }
   // Symlink guard: a symlink *inside* the vault could point outside it, which the
@@ -80,6 +88,11 @@ async function assertRealpathInVault(abs: string, root: string): Promise<void> {
       const real = await fs.realpath(probe);
       if (real !== realRoot && !real.startsWith(realRootSep)) {
         throw Object.assign(new Error('Path escapes vault'), { status: 400 });
+      }
+      // An in-vault symlink (`notes/x -> .git`) passes the literal `.git` check in
+      // resolveInVault; refuse it here, where the path is resolved.
+      if (hasGitSegment(path.relative(realRoot, real))) {
+        throw Object.assign(new Error('Path not allowed'), { status: 400 });
       }
       return; // deepest existing ancestor is inside the vault; the rest is new
     } catch (e: any) {
@@ -157,6 +170,28 @@ export async function exportZip(): Promise<Archiver> {
   (await listTree()).children?.forEach(addNode);
   void archive.finalize();
   return archive;
+}
+
+const NOTE_EXTS = new Set(['.md', '.markdown']);
+
+/**
+ * The agent API (`/api/v1/notes/*`) works on notes, not on any vault file. A
+ * write-scoped key must not plant `.github/workflows/*.yml`, overwrite an enabled
+ * `.obsidian/plugins/<id>/main.js` or touch `.gitattributes`, all of which
+ * `git add .` commits and pushes; nor may a read-scoped key read them. Refuse any
+ * dot-segment and any extension that is not a note's.
+ */
+export function assertAgentNotePath(rel: string): void {
+  const segs = rel.split(/[\\/]+/).filter(Boolean);
+  const ok =
+    segs.length > 0 &&
+    !segs.some((seg) => seg.startsWith('.')) &&
+    NOTE_EXTS.has(path.extname(rel).toLowerCase());
+  if (!ok) {
+    throw Object.assign(new Error('The agent API reads and writes notes (.md) outside dot-folders only'), {
+      status: 403,
+    });
+  }
 }
 
 export function isTextFile(rel: string): boolean {

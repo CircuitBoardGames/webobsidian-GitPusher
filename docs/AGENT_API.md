@@ -10,6 +10,8 @@ X-API-Key: wok_xxx
 
 Scopes: `read`, `write`, `search`. Rate limit: configurable (default 120 req/min/key).
 All `{path}` values are vault-relative (URL-encode slashes are fine, e.g. `Notes/Ideas.md`).
+`/notes/{path}` only reaches notes: a `.md`/`.markdown` path with no dot-folder or dotfile segment
+(`.obsidian/`, `.github/`, `.gitattributes`, …); anything else is refused with 403.
 
 ## Endpoints
 

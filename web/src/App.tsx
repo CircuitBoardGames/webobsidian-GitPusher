@@ -51,7 +51,8 @@ export default function App() {
   }, [setAuthed, setMustChangePassword]);
 
   useEffect(() => {
-    if (!authed) return;
+    // The server refuses every API but the password change until it is changed.
+    if (!authed || mustChangePassword) return;
     loadTree();
     // Deep link (/note/<path>) wins over the restored workspace's active note.
     const deepLink = initUrlSync();
@@ -93,7 +94,7 @@ export default function App() {
       window.clearTimeout(treeTimer);
       ws.close();
     };
-  }, [authed, loadTree]);
+  }, [authed, mustChangePassword, loadTree]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {

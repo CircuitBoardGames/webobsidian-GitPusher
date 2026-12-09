@@ -37,6 +37,11 @@ const SNAP_BASE = 15;
 /** Snapping is on by default; holding Alt (Ctrl on macOS) frees the drag. */
 const snapEnabled = (e: { altKey: boolean; ctrlKey: boolean }) => (IS_MAC ? !e.ctrlKey : !e.altKey);
 
+/** A link node's url comes from the .canvas file: open web links only, as the markdown paths do. */
+const openLinkNode = (url: unknown) => {
+  if (typeof url === 'string' && /^https?:\/\//i.test(url)) window.open(url, '_blank', 'noopener');
+};
+
 type Drag =
   | { mode: 'pan'; sx: number; sy: number; tx: number; ty: number; moved: boolean }
   | { mode: 'move'; cx: number; cy: number; orig: Map<string, { x: number; y: number }>; moved: boolean }
@@ -167,7 +172,7 @@ export default function CanvasView() {
     if (!n) return;
     if (n.type === 'text') setEditingNode(id);
     else if (n.type === 'file') openFile((n as any).file);
-    else if (n.type === 'link') window.open((n as any).url, '_blank', 'noopener');
+    else if (n.type === 'link') openLinkNode((n as any).url);
   };
 
   const newId = () => {
@@ -522,7 +527,7 @@ export default function CanvasView() {
     const items: ContextMenuItem[] = [
       ...(node.type === 'text' ? [{ label: 'Edit', icon: 'pencil', onClick: () => setEditingNode(node.id) }] : []),
       ...(node.type === 'file' ? [{ label: 'Open', icon: 'arrow-up-right', onClick: () => openFile((node as any).file) }] : []),
-      ...(node.type === 'link' ? [{ label: 'Open link', icon: 'globe', onClick: () => window.open((node as any).url, '_blank', 'noopener') }] : []),
+      ...(node.type === 'link' ? [{ label: 'Open link', icon: 'globe', onClick: () => openLinkNode((node as any).url) }] : []),
       { label: 'Set color', icon: 'palette', submenu: colorSub },
       { label: 'Duplicate', icon: 'file-plus', onClick: duplicateSelection },
       { label: 'Zoom to selection', icon: 'zoom-in', onClick: zoomToSelection },

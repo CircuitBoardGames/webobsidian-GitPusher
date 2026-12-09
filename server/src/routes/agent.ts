@@ -37,6 +37,7 @@ agentRouter.get(
   requireApiKey('read'),
   asyncHandler(async (req, res) => {
     const rel = decodeURIComponent((req.params as any)[0]);
+    vault.assertAgentNotePath(rel);
     if (!(await vault.exists(rel))) {
       res.status(404).json({ error: 'Not found' });
       return;
@@ -60,6 +61,7 @@ agentRouter.put(
   requireApiKey('write'),
   asyncHandler(async (req, res) => {
     const rel = decodeURIComponent((req.params as any)[0]);
+    vault.assertAgentNotePath(rel);
     const content = typeof req.body?.content === 'string' ? req.body.content : '';
     await vault.writeFileText(rel, content);
     reindex(rel);
@@ -73,6 +75,7 @@ agentRouter.patch(
   requireApiKey('write'),
   asyncHandler(async (req, res) => {
     const rel = decodeURIComponent((req.params as any)[0]);
+    vault.assertAgentNotePath(rel);
     const append = typeof req.body?.append === 'string' ? req.body.append : '';
     const existing = (await vault.exists(rel)) ? await vault.readFileText(rel) : '';
     const joined = existing && !existing.endsWith('\n') ? existing + '\n' + append : existing + append;
@@ -88,6 +91,7 @@ agentRouter.delete(
   requireApiKey('write'),
   asyncHandler(async (req, res) => {
     const rel = decodeURIComponent((req.params as any)[0]);
+    vault.assertAgentNotePath(rel);
     if (!(await vault.exists(rel))) {
       res.status(404).json({ error: 'Not found' });
       return;

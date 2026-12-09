@@ -1,7 +1,12 @@
 # PRD — WebObsidian
 
 > Product Requirements Document
-> Phiên bản: 1.6 · Cập nhật: 2026-07-14 · Trạng thái: Draft
+> Phiên bản: 1.7 · Cập nhật: 2026-12-09 · Trạng thái: Draft
+> Changelog 1.7 (bảo mật — deepsec #11–#16): (a) bắt buộc đổi pass mặc định được enforce **ở server**
+> (requireAuth và `/ws` trả 403 `mustChangePassword` cho tới khi đổi pass); (b) Agent API `/api/v1/notes/*`
+> chỉ nhận note `.md`/`.markdown`, không đi vào thư mục bắt đầu bằng dấu chấm; (c) `ALLOWED_ROOTS` chỉ có thể
+> thu hẹp, không mở rộng từ request; (d) đường dẫn đã resolve nằm trong `.git` bị từ chối; (e) desktop chỉ mở
+> link ngoài `http(s)` và không điều hướng cửa sổ ra khỏi origin của app.
 > Changelog 1.6 (FR-2/FR-3/FR-4 — public-fork feature set, theo yêu cầu người dùng): (a) **FR-3**
 > login screen giờ có vault-folder text field + file browser pre-auth (`GET /auth/browse`), cùng
 > URL query autofill (`?vaultPath=...`) cho field không nhạy cảm — password không hỗ trợ autofill
@@ -240,6 +245,9 @@ webobsidian/
   (sửa tay, dạng scrypt hash) **hoặc** biến môi trường `WEBOBSIDIAN_PASSWORD` (plaintext). Login
   chấp nhận pass override **bất kể** người dùng đã đổi pass hay chưa. Mặc định không có override.
 - Đăng nhập 1 password → JWT trong httpOnly cookie.
+- Bắt buộc đổi pass mặc định được enforce **ở server**: khi `auth.userPasswordHash` còn rỗng, mọi
+  route cần auth (và `/ws`) trả 403 `{ mustChangePassword: true }`, chỉ trừ `/auth/change-password`
+  và `/auth/me` — client bỏ qua UI (curl, script) cũng không dùng được pass `123456`.
 - Mọi route web & file API yêu cầu auth (trừ `/login`, healthcheck).
 - **Vault picker trên màn login (pre-auth)**: ô nhập đường dẫn vault + nút "Browse…" mở file
   browser (giới hạn `ALLOWED_ROOTS`, cùng logic containment với Settings → Vault path). Chọn xong

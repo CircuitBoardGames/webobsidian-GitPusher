@@ -5,6 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { isAppUrl, isSafeExternalUrl } from './external';
 
 // ---------------------------------------------------------------------------
 // Paths & persisted desktop config
@@ -287,11 +288,18 @@ function createWindow(): void {
 
   mainWindow.loadURL(baseUrl(serverPort));
 
-  // Open external links (http/https not on our origin) in the system browser.
+  // Open external links (http/https not on our origin) in the system browser;
+  // any other scheme is dropped (see isSafeExternalUrl).
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith(baseUrl(serverPort))) return { action: 'allow' };
-    shell.openExternal(url);
+    if (isAppUrl(url, baseUrl(serverPort))) return { action: 'allow' };
+    if (isSafeExternalUrl(url)) void shell.openExternal(url);
     return { action: 'deny' };
+  });
+  // The window itself never leaves the app's origin.
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    if (isAppUrl(url, baseUrl(serverPort))) return;
+    event.preventDefault();
+    if (isSafeExternalUrl(url)) void shell.openExternal(url);
   });
 
   mainWindow.on('closed', () => {

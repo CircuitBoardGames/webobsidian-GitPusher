@@ -8,6 +8,8 @@ import {
   redactSettings,
   ensureVaultBrowsable,
   assertVaultPathAllowed,
+  assertRootsWithin,
+  effectiveRoots,
   browseFolder,
 } from '../services/settings.js';
 
@@ -32,10 +34,14 @@ settingsRouter.put(
     if (body.vault && typeof body.vault.path === 'string' && body.vault.path) {
       await assertVaultPathAllowed(body.vault);
     }
+    const cap = await effectiveRoots();
     const updated = await updateSettings((d) => {
       if (body.vault) {
         Object.assign(d.vault, sanitizeVault(body.vault));
         ensureVaultBrowsable(d);
+        // Checked on the result, so neither body roots nor the parent dir
+        // ensureVaultBrowsable adds can widen what the files API may reach.
+        assertRootsWithin(d.vault.allowedRoots, cap);
       }
       if (body.git) {
         const { token, ...rest } = body.git;

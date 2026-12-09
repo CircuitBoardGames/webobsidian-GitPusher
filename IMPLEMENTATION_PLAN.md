@@ -4,7 +4,7 @@
 > Quy ước: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong.
 > Cập nhật file này **mỗi khi** một mục thay đổi trạng thái.
 
-Cập nhật lần cuối: 2026-07-14 (Phase 28 — vault picker pre-auth + URL autofill, graph group color hashing, PR creation, vault zip export)
+Cập nhật lần cuối: 2026-12-09 (bảo mật — deepsec #11–#16)
 
 ---
 
@@ -462,6 +462,9 @@ Cập nhật lần cuối: 2026-07-14 (Phase 28 — vault picker pre-auth + URL 
   this session) — exercise both against a real git-backed vault before relying on them.
 
 ### Nhật ký tiến độ
+- 2026-12-09: Security hardening for deepsec #11–#16 (PRD 1.7): server-enforced default-password change,
+  agent notes API limited to .md/.markdown outside dot-folders, allowed roots narrow-only, `.git` paths refused,
+  desktop opens only http(s) externally. First automated tests (server/test, desktop/test) and a CI Test step.
 - 2026-07-14: Phase 28 (public-fork feature set) — see phase items above for the full breakdown.
   Ported the *UX pattern* of a login-time data-source gate + a floating pending-changes panel from
   an internal experiment (`graphify-out/obsidian/vault-viewer.html` + `scripts/build_vault_index.py`
