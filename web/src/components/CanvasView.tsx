@@ -37,9 +37,12 @@ const SNAP_BASE = 15;
 /** Snapping is on by default; holding Alt (Ctrl on macOS) frees the drag. */
 const snapEnabled = (e: { altKey: boolean; ctrlKey: boolean }) => (IS_MAC ? !e.ctrlKey : !e.altKey);
 
-/** A link node's url comes from the .canvas file: open web links only, as the markdown paths do. */
+/** A link node's url comes from the .canvas file: web links only, as the markdown paths do. */
+const webUrl = (url: unknown): string | undefined =>
+  typeof url === 'string' && /^https?:\/\//i.test(url) ? url : undefined;
 const openLinkNode = (url: unknown) => {
-  if (typeof url === 'string' && /^https?:\/\//i.test(url)) window.open(url, '_blank', 'noopener');
+  const safe = webUrl(url);
+  if (safe) window.open(safe, '_blank', 'noopener');
 };
 
 type Drag =
@@ -1493,7 +1496,7 @@ export default function CanvasView() {
               )}
               {n.type === 'file' && <FileNodeBody file={(n as any).file} />}
               {n.type === 'link' && (
-                <a className="canvas-link-body" href={(n as any).url} target="_blank" rel="noopener" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => e.preventDefault()}>
+                <a className="canvas-link-body" href={webUrl((n as any).url)} target="_blank" rel="noopener" onPointerDown={(e) => e.stopPropagation()} onClick={(e) => e.preventDefault()}>
                   <Icon name="globe" size={22} />
                   <span className="url">{(n as any).url}</span>
                 </a>

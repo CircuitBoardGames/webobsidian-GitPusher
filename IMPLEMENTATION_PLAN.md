@@ -462,6 +462,8 @@ Cập nhật lần cuối: 2026-12-09 (bảo mật — deepsec #11–#16)
   this session) — exercise both against a real git-backed vault before relying on them.
 
 ### Nhật ký tiến độ
+- 2026-12-09 (review follow-up, lows): canvas link nodes render an `href` only for http(s);
+  `browseFolder` uses `effectiveRoots()` instead of its own copy of the fallback chain; unused test imports dropped.
 - 2026-12-09 (review follow-up, PRD 1.7 (g)): while on the default password, `POST /auth/login` with a
   `vaultPath` gets 403 and `GET /auth/browse` gets 403; both work once the password is changed. Browse stays
   public after that, by design (FR-3 records why). `server/test/auth-vault-pick.test.ts`.

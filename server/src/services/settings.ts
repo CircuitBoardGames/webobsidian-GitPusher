@@ -238,12 +238,7 @@ export async function browseFolder(dir?: string): Promise<{
   roots: string[];
   folders: { name: string; path: string }[];
 }> {
-  const s = await getSettings();
-  const roots = s.vault.allowedRoots.length
-    ? s.vault.allowedRoots
-    : config.allowedRoots.length
-      ? config.allowedRoots
-      : [os.homedir()];
+  const roots = await effectiveRoots(); // the same roots a vault path is checked against
   const resolved = dir ? path.resolve(dir) : path.resolve(roots[0]);
 
   const allowed = roots.some((r) => {
