@@ -28,6 +28,10 @@ probe.get('/open/boom', () => {
 probe.get('/open/bad', () => {
   throw Object.assign(new Error('Path not allowed'), { status: 400 });
 });
+probe.get('/open/enoent', () => {
+  // The shape `res.sendFile` passes on for a missing file: a Node system error with a 404 status.
+  throw Object.assign(new Error(INTERNAL), { code: 'ENOENT', syscall: 'stat', status: 404 });
+});
 probe.get('/owner/boom', requireSession, () => {
   throw new Error(INTERNAL);
 });
@@ -49,6 +53,10 @@ test('an unauthenticated 5xx carries no internal detail', async () => {
 
 test('a 4xx message still reaches an unauthenticated caller', async () => {
   assert.deepEqual(await errorOf('/probe/open/bad'), { status: 400, error: 'Path not allowed' });
+});
+
+test('an unauthenticated 4xx from a system error carries no server path', async () => {
+  assert.deepEqual(await errorOf('/probe/open/enoent'), { status: 404, error: 'Not Found' });
 });
 
 test('the signed-in owner still sees the 5xx message', async () => {
