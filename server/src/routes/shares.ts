@@ -3,6 +3,7 @@ import type { Request } from 'express';
 import jwt from 'jsonwebtoken';
 import { asyncHandler } from '../middleware/error.js';
 import { requireAuth } from '../middleware/auth.js';
+import { shareUnlockRateLimit } from '../middleware/ratelimit.js';
 import * as vault from '../services/vault.js';
 import { resolveFile } from '../services/fileindex.js';
 import { hashPassword, verifyPassword } from '../services/auth.js';
@@ -149,6 +150,7 @@ export async function isUnlocked(req: Request, share: ShareRecord): Promise<bool
 // public endpoints (httpOnly so embedded <img> requests send it automatically).
 publicSharesRouter.post(
   '/:id/unlock',
+  shareUnlockRateLimit,
   asyncHandler(async (req, res) => {
     const share = await getActiveShare(req.params.id);
     if (!share || !share.passwordHash) {
