@@ -1,5 +1,6 @@
 import { getSettings } from './settings.js';
 import { sync } from './git.js';
+import { redactUrlCreds } from '../lib/redact.js';
 
 /** Periodic auto-sync when enabled in settings (PRD FR-4). */
 let timer: NodeJS.Timeout | null = null;
@@ -25,7 +26,7 @@ async function tick(): Promise<void> {
     if (res.ok) console.log('[autosync] ok:', res.log.join(' | '));
     else console.warn('[autosync] not-ok:', res.log.join(' | '));
   } catch (e: any) {
-    console.warn('[autosync] failed:', e.message);
+    console.warn('[autosync] failed:', redactUrlCreds(e?.message)); // git errors echo the remote URL
   } finally {
     running = false;
   }
