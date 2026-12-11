@@ -11,6 +11,7 @@ export const COOKIE_NAME = 'webobsidian_token';
 export async function requireSession(req: Request, res: Response, next: NextFunction): Promise<void> {
   const token = req.cookies?.[COOKIE_NAME] || bearer(req);
   if (token && (await verifyToken(token))) {
+    res.locals.authenticated = true; // the error handler shows this caller a 5xx message (#25)
     next();
     return;
   }
@@ -33,6 +34,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     res.status(403).json({ error: 'Change the default password first', mustChangePassword: true });
     return;
   }
+  res.locals.authenticated = true; // the error handler shows this caller a 5xx message (#25)
   next();
 }
 
