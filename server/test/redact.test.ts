@@ -40,6 +40,13 @@ const headerLeaks = [
   ['remote: used token ghp_SECRET123 for push', 'ghp_SECRET123'],
   ['sent Basic dXNlcjpwYXNz', 'dXNlcjpwYXNz'],
   ['Bearer ***SECRET', 'SECRET'],
+  // review of 5ea7dba: a quoted credential after a scheme word, and schemes beyond Basic/Bearer/token
+  ['Bearer "ghp_QUOTED1"', 'ghp_QUOTED1'],
+  ["Bearer 'ghp_QUOTED2'", 'ghp_QUOTED2'],
+  ['Authorization: Bearer "ghp_QUOTED3"', 'ghp_QUOTED3'],
+  ["Authorization: Basic 'dXNlcjpxdW90ZWQ='", 'dXNlcjpxdW90ZWQ='],
+  ['Authorization: Negotiate YIIGhgYGKwYBBQUC', 'YIIGhgYGKwYBBQUC'],
+  ['Authorization: NTLM TlRMTVNTUAABAAAA', 'TlRMTVNTUAABAAAA'],
 ] as const;
 
 for (const [line, secret] of headerLeaks) {
